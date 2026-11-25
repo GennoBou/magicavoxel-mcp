@@ -1,4 +1,3 @@
-# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -20,33 +19,27 @@ wheels/
 .installed.cfg
 *.egg
 
-# Virtual Environment
 venv/
 env/
 ENV/
-.venv
+.venv/
 
-# IDE
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-# MCP Context
 .mcp_context.json
+.pytest_cache/
+.serena/
+export/
+*.pkl
 
-# OS
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# Test files (optional - uncomment if you don't want test .vox files)
-# vox/*.vox
-# But keep the directory structure
-!vox/.gitkeep
-
-# Temporary files
 *.tmp
 *.log
 *.bak
