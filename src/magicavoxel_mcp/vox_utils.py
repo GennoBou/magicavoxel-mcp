@@ -20,6 +20,8 @@ except ImportError:
 GRID = 256
 NEIGHBORS = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
 MAX_VOXELS = 1 << 22
+MAX_SLICE_SPAN = 64
+SNAPSHOT_ANGLES = ("front", "back", "left", "right", "top", "bottom")
 
 
 def _span(a: int, b: int) -> range:
@@ -38,6 +40,31 @@ def _check_color(color_index: int) -> None:
     """Validate that a color index is within 0-255."""
     if not 0 <= color_index <= 255:
         raise ValueError(f"Color index {color_index} is outside 0-255")
+
+
+def _normalize_region(
+    x1: Optional[int] = None,
+    y1: Optional[int] = None,
+    z1: Optional[int] = None,
+    x2: Optional[int] = None,
+    y2: Optional[int] = None,
+    z2: Optional[int] = None,
+) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+    """Validate optional region bounds on 0-255 and return inclusive (lo, hi) corners."""
+    pairs = ((x1, x2), (y1, y2), (z1, z2))
+    lo = []
+    hi = []
+    for name_pair, (a, b) in zip((("x1", "x2"), ("y1", "y2"), ("z1", "z2")), pairs):
+        for label, val in zip(name_pair, (a, b)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or not 0 <= val < GRID):
+                raise ValueError(f"Coordinate {label}={val!r} is outside 0-{GRID - 1}")
+        if a is not None and b is not None:
+            lo.append(min(a, b))
+            hi.append(max(a, b))
+        else:
+            lo.append(0 if a is None else a)
+            hi.append(GRID - 1 if b is None else b)
+    return (lo[0], lo[1], lo[2]), (hi[0], hi[1], hi[2])
 
 
 class VoxelModel:
@@ -261,10 +288,31 @@ class VoxelModel:
             hollow,
         )
 
-    def replace_color(self, old_color: int, new_color: int) -> int:
-        """Replace all voxels of old_color with new_color (0 removes them) and return the count."""
+    def replace_color(
+        self,
+        old_color: int,
+        new_color: int,
+        x1: Optional[int] = None,
+        y1: Optional[int] = None,
+        z1: Optional[int] = None,
+        x2: Optional[int] = None,
+        y2: Optional[int] = None,
+        z2: Optional[int] = None,
+        surface_only: bool = False,
+    ) -> int:
+        """Replace matching voxels of old_color with new_color (0 removes them) and return the count."""
+        _check_color(old_color)
         _check_color(new_color)
-        matches = [p for p, c in self.voxels.items() if c == old_color]
+        lo, hi = _normalize_region(x1, y1, z1, x2, y2, z2)
+        matches = []
+        for pos, c in self.voxels.items():
+            if c != old_color:
+                continue
+            if not (lo[0] <= pos[0] <= hi[0] and lo[1] <= pos[1] <= hi[1] and lo[2] <= pos[2] <= hi[2]):
+                continue
+            if surface_only and all((pos[0] + dx, pos[1] + dy, pos[2] + dz) in self.voxels for dx, dy, dz in NEIGHBORS):
+                continue
+            matches.append(pos)
         for pos in matches:
             self.set_voxel(*pos, new_color)
         return len(matches)
@@ -553,6 +601,137 @@ class VoxelModel:
                     surface.append((x, y, z))
                     break
         return surface
+
+    def find_voxels(
+        self,
+        color_index: Optional[int] = None,
+        surface_only: bool = False,
+        x1: Optional[int] = None,
+        y1: Optional[int] = None,
+        z1: Optional[int] = None,
+        x2: Optional[int] = None,
+        y2: Optional[int] = None,
+        z2: Optional[int] = None,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        """Find voxels matching color, surface exposure, and region filters up to limit."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"Limit {limit!r} must be a positive integer")
+        if color_index is not None and not 1 <= color_index <= 255:
+            raise ValueError(f"Color index {color_index} is outside 1-255")
+        lo, hi = _normalize_region(x1, y1, z1, x2, y2, z2)
+
+        matched: List[Tuple[int, int, int, int]] = []
+        color_counts: Dict[int, int] = {}
+        for pos in sorted(self.voxels):
+            c = self.voxels[pos]
+            if color_index is not None and c != color_index:
+                continue
+            if not (lo[0] <= pos[0] <= hi[0] and lo[1] <= pos[1] <= hi[1] and lo[2] <= pos[2] <= hi[2]):
+                continue
+            if surface_only and all((pos[0] + dx, pos[1] + dy, pos[2] + dz) in self.voxels for dx, dy, dz in NEIGHBORS):
+                continue
+            matched.append((pos[0], pos[1], pos[2], c))
+            color_counts[c] = color_counts.get(c, 0) + 1
+
+        bounds = None
+        if matched:
+            xs = [p[0] for p in matched]
+            ys = [p[1] for p in matched]
+            zs = [p[2] for p in matched]
+            bounds = ((min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs)))
+
+        total_count = len(matched)
+        return {
+            "total_count": total_count,
+            "bounds": bounds,
+            "color_counts": dict(sorted(color_counts.items())),
+            "voxels": matched[:limit],
+            "truncated": total_count > limit,
+        }
+
+    def get_slice(
+        self,
+        axis: str,
+        index: int,
+        x1: Optional[int] = None,
+        y1: Optional[int] = None,
+        z1: Optional[int] = None,
+        x2: Optional[int] = None,
+        y2: Optional[int] = None,
+        z2: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Return a 2D cross-section grid at axis=index, auto-trimmed when bounds are omitted."""
+        if axis not in ("x", "y", "z"):
+            raise ValueError(f"Axis must be 'x', 'y' or 'z', not {axis!r}")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < GRID:
+            raise ValueError(f"Slice index {index!r} is outside 0-{GRID - 1}")
+        lo, hi = _normalize_region(x1, y1, z1, x2, y2, z2)
+
+        axis_map = {
+            "y": (1, 0, 2, "x", "z", x1, x2, z1, z2),
+            "x": (0, 1, 2, "y", "z", y1, y2, z1, z2),
+            "z": (2, 0, 1, "x", "y", x1, x2, y1, y2),
+        }
+        fixed_idx, col_idx, row_idx, col_name, row_name, u1, u2, v1, v2 = axis_map[axis]
+
+        slice_map: Dict[Tuple[int, int], int] = {}
+        for pos, color in self.voxels.items():
+            if pos[fixed_idx] != index:
+                continue
+            if not (lo[col_idx] <= pos[col_idx] <= hi[col_idx] and lo[row_idx] <= pos[row_idx] <= hi[row_idx]):
+                continue
+            slice_map[(pos[col_idx], pos[row_idx])] = color
+
+        if not slice_map:
+            return {
+                "axis": axis,
+                "index": index,
+                "voxel_count": 0,
+                "col_axis": col_name,
+                "row_axis": row_name,
+                "col_range": None,
+                "row_range": None,
+                "rows": [],
+            }
+
+        us = [u for u, _ in slice_map]
+        vs = [v for _, v in slice_map]
+
+        def _axis_span(b1: Optional[int], b2: Optional[int], vals: List[int]) -> Tuple[int, int]:
+            if b1 is None and b2 is None:
+                return min(vals), max(vals)
+            if b1 is not None and b2 is not None:
+                return min(b1, b2), max(b1, b2)
+            if b1 is not None:
+                return b1, max(b1, max(vals))
+            return min(b2, min(vals)), b2
+
+        col_lo, col_hi = _axis_span(u1, u2, us)
+        row_lo, row_hi = _axis_span(v1, v2, vs)
+        width = col_hi - col_lo + 1
+        height = row_hi - row_lo + 1
+        if width > MAX_SLICE_SPAN or height > MAX_SLICE_SPAN:
+            raise ValueError(
+                f"Slice {axis}={index} span {width}x{height} exceeds {MAX_SLICE_SPAN}x{MAX_SLICE_SPAN}; "
+                f"occupied {col_name}={min(us)}..{max(us)}, {row_name}={min(vs)}..{max(vs)} "
+                f"({len(slice_map)} voxels). Narrow the range with {col_name}1/{col_name}2 and {row_name}1/{row_name}2."
+            )
+
+        rows = [
+            (r, [slice_map.get((c, r), 0) for c in range(col_lo, col_hi + 1)])
+            for r in range(row_hi, row_lo - 1, -1)
+        ]
+        return {
+            "axis": axis,
+            "index": index,
+            "voxel_count": len(slice_map),
+            "col_axis": col_name,
+            "row_axis": row_name,
+            "col_range": (col_lo, col_hi),
+            "row_range": (row_lo, row_hi),
+            "rows": rows,
+        }
 
     def subtract_region(self, x1: int, y1: int, z1: int, x2: int, y2: int, z2: int) -> None:
         """Remove all voxels in a region (boolean subtract)."""
@@ -1907,6 +2086,94 @@ class VoxScene:
                 world[(rx + t[0], ry + t[1], rz + t[2])] = color
         return world
 
+    def find_overlaps(
+        self,
+        model_index: Optional[int] = None,
+        include_hidden: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Find world-space voxel overlaps between placed model instances."""
+        if model_index is not None:
+            self.get_model(model_index)
+
+        instances, _, has_graph = self._collect_placed_instances()
+        if not has_graph:
+            if len(self.models) <= 1:
+                return []
+            instances = []
+            for idx, m in enumerate(self.models):
+                size = m.file_size()
+                instances.append({
+                    "model_index": idx,
+                    "name": "",
+                    "mat": IDENTITY_ROTATION,
+                    "t": (size[0] // 2, size[1] // 2, size[2] // 2),
+                    "origin": (0, 0, 0),
+                    "rotation": (0, 0, 0),
+                    "layer_id": 0,
+                    "hidden": False,
+                })
+
+        active = [inst for inst in instances if include_hidden or not inst["hidden"]]
+        world_map: Dict[Tuple[int, int, int], List[Tuple[int, Tuple[int, int, int]]]] = {}
+        for inst_idx, inst in enumerate(active):
+            model = self.models[inst["model_index"]]
+            if not model.voxels:
+                continue
+            size = model.file_size()
+            cx, cy, cz = size[0] // 2, size[1] // 2, size[2] // 2
+            mat = inst["mat"]
+            t = inst["t"]
+            for x, y, z in model.voxels:
+                rx, ry, rz = _apply_matrix(mat, (x - cx, y - cy, z - cz))
+                wpos = (rx + t[0], ry + t[1], rz + t[2])
+                world_map.setdefault(wpos, []).append((inst_idx, (x, y, z)))
+
+        pair_points: Dict[Tuple[int, int], Dict[str, List[Tuple[int, int, int]]]] = {}
+        for wpos, entries in world_map.items():
+            if len(entries) < 2:
+                continue
+            for a_idx in range(len(entries)):
+                for b_idx in range(a_idx + 1, len(entries)):
+                    i, pos_a = entries[a_idx]
+                    j, pos_b = entries[b_idx]
+                    if i == j:
+                        continue
+                    if i > j:
+                        i, j = j, i
+                        pos_a, pos_b = pos_b, pos_a
+                    inst_a, inst_b = active[i], active[j]
+                    if model_index is not None and inst_a["model_index"] != model_index and inst_b["model_index"] != model_index:
+                        continue
+                    bucket = pair_points.setdefault((i, j), {"world": [], "local_a": [], "local_b": []})
+                    bucket["world"].append(wpos)
+                    bucket["local_a"].append(pos_a)
+                    bucket["local_b"].append(pos_b)
+
+        def _bounds(pts: List[Tuple[int, int, int]]) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+            return (
+                (min(p[0] for p in pts), min(p[1] for p in pts), min(p[2] for p in pts)),
+                (max(p[0] for p in pts), max(p[1] for p in pts), max(p[2] for p in pts)),
+            )
+
+        overlaps = []
+        for (i, j), bucket in pair_points.items():
+            inst_a, inst_b = active[i], active[j]
+            overlaps.append({
+                "model_a": inst_a["model_index"],
+                "name_a": inst_a["name"],
+                "instance_a": i,
+                "model_b": inst_b["model_index"],
+                "name_b": inst_b["name"],
+                "instance_b": j,
+                "voxel_count": len(bucket["world"]),
+                "world_bounds": _bounds(bucket["world"]),
+                "local_bounds_a": _bounds(bucket["local_a"]),
+                "local_bounds_b": _bounds(bucket["local_b"]),
+            })
+
+        overlaps.sort(key=lambda e: (-e["voxel_count"], e["model_a"], e["model_b"], e["instance_a"], e["instance_b"]))
+        return overlaps
+
 
 def _parse_vox_chunks(data: bytes) -> Tuple[int, List[Tuple[bytes, bytes, bytes]]]:
     """Parse header and top-level MAIN child chunks from raw .vox bytes."""
@@ -2250,8 +2517,14 @@ def _render_voxels_to_image(
     palette: List[Tuple[int, int, int, int]],
     angle: str,
     output_path: Path,
+    shading: str = "depth",
+    scale: Optional[int] = None,
 ) -> bool:
-    """Render a depth-shaded orthographic PNG view from an arbitrary voxel dictionary."""
+    """Render an orthographic PNG view from an arbitrary voxel dictionary."""
+    if shading not in ("depth", "flat"):
+        raise ValueError(f"Shading must be 'depth' or 'flat', not {shading!r}")
+    if scale is not None and (isinstance(scale, bool) or not isinstance(scale, int) or not 1 <= scale <= 16):
+        raise ValueError(f"Scale {scale!r} must be an integer between 1 and 16")
     if not PIL_AVAILABLE or not voxels:
         return False
 
@@ -2292,10 +2565,13 @@ def _render_voxels_to_image(
     pixels = img.load()
     for (column, row), (depth, color_index) in nearest.items():
         r, g, b, a = palette[color_index]
-        light = 1 - 0.55 * (depth - near) / span
+        light = 1.0 if shading == "flat" else 1 - 0.55 * (depth - near) / span
         pixels[column, row] = (int(r * light), int(g * light), int(b * light), a)
-    scale = max(1, 256 // max(img_w, img_h))
-    img = img.resize((img_w * scale, img_h * scale), Image.NEAREST)
+    if scale is None:
+        use_scale = max(1, 512 // max(img_w, img_h))
+    else:
+        use_scale = min(scale, max(1, 4096 // max(img_w, img_h)))
+    img = img.resize((img_w * use_scale, img_h * use_scale), Image.NEAREST)
 
     output_path = Path(output_path)
     fd, tmp_path = tempfile.mkstemp(dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp")
@@ -2313,37 +2589,69 @@ def _render_voxels_to_image(
         raise
 
 
-def render_model_to_image(model: VoxelModel, angle: str, output_path: Path) -> bool:
-    """Render a depth-shaded orthographic PNG view of a single Z-up VoxelModel."""
-    return _render_voxels_to_image(model.voxels, model.palette, angle, output_path)
+def _normalize_angles(angles: Optional[List[str]]) -> List[str]:
+    """Validate and deduplicate requested snapshot view angles."""
+    if angles is None:
+        return list(SNAPSHOT_ANGLES)
+    for angle in angles:
+        if angle not in SNAPSHOT_ANGLES:
+            raise ValueError(f"Unknown snapshot angle {angle!r}; expected one of {', '.join(SNAPSHOT_ANGLES)}")
+    return list(dict.fromkeys(angles))
 
 
-def render_model_all_angles(model: VoxelModel, base_output_path: Path) -> Dict[str, Path]:
-    """Render orthographic PNG views of a single model from all six sides."""
-    angles = ["front", "back", "left", "right", "top", "bottom"]
+def render_model_to_image(
+    model: VoxelModel,
+    angle: str,
+    output_path: Path,
+    shading: str = "depth",
+    scale: Optional[int] = None,
+) -> bool:
+    """Render an orthographic PNG view of a single Z-up VoxelModel."""
+    return _render_voxels_to_image(model.voxels, model.palette, angle, output_path, shading=shading, scale=scale)
+
+
+def render_model_all_angles(
+    model: VoxelModel,
+    base_output_path: Path,
+    angles: Optional[List[str]] = None,
+    shading: str = "depth",
+    scale: Optional[int] = None,
+) -> Dict[str, Path]:
+    """Render orthographic PNG views of a single model for the requested angles."""
     results = {}
 
-    for angle in angles:
+    for angle in _normalize_angles(angles):
         output_path = base_output_path.parent / f"{base_output_path.stem}_{angle}.png"
-        if render_model_to_image(model, angle, output_path):
+        if render_model_to_image(model, angle, output_path, shading=shading, scale=scale):
             results[angle] = output_path
 
     return results
 
 
-def render_scene_to_image(scene: VoxScene, angle: str, output_path: Path) -> bool:
-    """Render a depth-shaded orthographic PNG view of the composed VoxScene."""
-    return _render_voxels_to_image(scene.world_voxels(), scene.palette, angle, output_path)
+def render_scene_to_image(
+    scene: VoxScene,
+    angle: str,
+    output_path: Path,
+    shading: str = "depth",
+    scale: Optional[int] = None,
+) -> bool:
+    """Render an orthographic PNG view of the composed VoxScene."""
+    return _render_voxels_to_image(scene.world_voxels(), scene.palette, angle, output_path, shading=shading, scale=scale)
 
 
-def render_scene_all_angles(scene: VoxScene, base_output_path: Path) -> Dict[str, Path]:
-    """Render orthographic PNG views of the composed VoxScene from all six sides."""
-    angles = ["front", "back", "left", "right", "top", "bottom"]
+def render_scene_all_angles(
+    scene: VoxScene,
+    base_output_path: Path,
+    angles: Optional[List[str]] = None,
+    shading: str = "depth",
+    scale: Optional[int] = None,
+) -> Dict[str, Path]:
+    """Render orthographic PNG views of the composed VoxScene for the requested angles."""
     results = {}
 
-    for angle in angles:
+    for angle in _normalize_angles(angles):
         output_path = base_output_path.parent / f"{base_output_path.stem}_{angle}.png"
-        if render_scene_to_image(scene, angle, output_path):
+        if render_scene_to_image(scene, angle, output_path, shading=shading, scale=scale):
             results[angle] = output_path
 
     return results

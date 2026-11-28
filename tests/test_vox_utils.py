@@ -24,6 +24,7 @@ from magicavoxel_mcp.vox_utils import (
     read_bytes_with_retry,
     read_vox_file,
     read_vox_scene,
+    render_model_all_angles,
     render_model_to_image,
     render_scene_all_angles,
     write_vox_file,
@@ -407,6 +408,73 @@ class GeometryTests(unittest.TestCase):
         self.assertGreater(changed, 0)
         self.assertEqual(random.random(), expected)
 
+    def test_replace_color_region_and_surface_only(self):
+        model = VoxelModel()
+        model.fill_box(0, 0, 0, 2, 2, 2, 2)
+        model.fill_box(0, 0, 5, 2, 2, 5, 2)
+        replaced = model.replace_color(2, 4, z1=2, z2=0, surface_only=True)
+        self.assertEqual(replaced, 26)
+        self.assertEqual(model.get_voxel(1, 1, 1), 2)
+        self.assertEqual(model.get_voxel(0, 0, 0), 4)
+        self.assertEqual(model.get_voxel(0, 0, 5), 2)
+
+        shell_model = VoxelModel()
+        shell_model.fill_box(10, 10, 10, 12, 12, 12, 5)
+        removed = shell_model.replace_color(5, 0, surface_only=True)
+        self.assertEqual(removed, 26)
+        self.assertEqual(shell_model.voxels, {(11, 11, 11): 5})
+
+    def test_find_voxels_filters_and_limit(self):
+        model = VoxelModel()
+        model.fill_box(0, 0, 0, 2, 2, 2, 1)
+        model.set_voxel(1, 1, 1, 2)
+        model.set_voxel(0, 1, 1, 2)
+
+        surface = model.find_voxels(color_index=2, surface_only=True)
+        self.assertEqual(surface["total_count"], 1)
+        self.assertEqual(surface["voxels"], [(0, 1, 1, 2)])
+
+        all_c2 = model.find_voxels(color_index=2, surface_only=False)
+        self.assertEqual(all_c2["total_count"], 2)
+        self.assertEqual(all_c2["bounds"], ((0, 1, 1), (1, 1, 1)))
+
+        limited = model.find_voxels(x1=1, x2=2, limit=3)
+        self.assertEqual(limited["total_count"], 18)
+        self.assertEqual(len(limited["voxels"]), 3)
+        self.assertTrue(limited["truncated"])
+
+    def test_get_slice_axes_auto_trim_and_span_guard(self):
+        model = VoxelModel()
+        model.set_voxel(2, 5, 1, 3)
+        model.set_voxel(4, 5, 3, 7)
+
+        y_slice = model.get_slice("y", 5)
+        self.assertEqual(y_slice["col_axis"], "x")
+        self.assertEqual(y_slice["row_axis"], "z")
+        self.assertEqual(y_slice["col_range"], (2, 4))
+        self.assertEqual(y_slice["row_range"], (1, 3))
+        self.assertEqual(y_slice["rows"], [(3, [0, 0, 7]), (2, [0, 0, 0]), (1, [3, 0, 0])])
+
+        x_slice = model.get_slice("x", 2)
+        self.assertEqual(x_slice["col_axis"], "y")
+        self.assertEqual(x_slice["rows"], [(1, [3])])
+
+        z_slice = model.get_slice("z", 1)
+        self.assertEqual(z_slice["col_axis"], "x")
+        self.assertEqual(z_slice["row_axis"], "y")
+        self.assertEqual(z_slice["rows"], [(5, [3])])
+
+        empty_slice = model.get_slice("y", 99)
+        self.assertEqual(empty_slice["voxel_count"], 0)
+        self.assertEqual(empty_slice["rows"], [])
+
+        wide = VoxelModel()
+        wide.set_voxel(0, 0, 0, 1)
+        wide.set_voxel(70, 0, 0, 1)
+        with self.assertRaises(ValueError) as ctx:
+            wide.get_slice("y", 0)
+        self.assertIn("x=0..70", str(ctx.exception))
+
 
 class RenderTests(TempDirTest):
     """Tests for orthographic PNG rendering."""
@@ -448,6 +516,28 @@ class RenderTests(TempDirTest):
         wall = img.getpixel((0, 4 * scale))
         door = img.getpixel((2 * scale, 4 * scale))
         self.assertLess(sum(door[:3]), sum(wall[:3]) * 0.6)
+
+    def test_flat_shading_angles_subset_and_explicit_scale(self):
+        from PIL import Image
+
+        model = VoxelModel()
+        model.palette[1] = (200, 100, 50, 255)
+        model.palette[2] = (10, 20, 30, 255)
+        model.set_voxel(0, 0, 0, 1)
+        model.set_voxel(1, 5, 0, 2)
+
+        flat_path = self.dir / "flat_front.png"
+        self.assertTrue(render_model_to_image(model, "front", flat_path, shading="flat", scale=3))
+        img = Image.open(flat_path)
+        self.assertEqual(img.size, (6, 3))
+        self.assertEqual(img.getpixel((0, 0)), (200, 100, 50, 255))
+        self.assertEqual(img.getpixel((3, 0)), (10, 20, 30, 255))
+
+        subset = render_model_all_angles(model, self.dir / "subset", angles=["front", "left", "front"], shading="flat", scale=2)
+        self.assertEqual(list(subset.keys()), ["front", "left"])
+        self.assertTrue(subset["front"].exists())
+        self.assertTrue(subset["left"].exists())
+        self.assertFalse((self.dir / "subset_back.png").exists())
 
 
 class SceneTests(TempDirTest):
@@ -630,6 +720,34 @@ class MultiModelSceneTests(TempDirTest):
         self.assertEqual(set(renders.keys()), {"front", "back", "left", "right", "top", "bottom"})
         img = Image.open(renders["front"])
         self.assertGreater(img.width, img.height)
+
+    def test_find_overlaps_detects_translated_rotated_and_respects_visibility(self):
+        scene = VoxScene([VoxelModel(3, 3, 3)])
+        scene.models[0].fill_box(0, 0, 0, 2, 2, 2, 1)
+        idx1 = scene.add_model(width=4, depth=2, height=2, name="part", pos_x=2, pos_y=1, pos_z=1, layer_id=1)
+        scene.models[idx1].fill_box(0, 0, 0, 3, 1, 1, 2)
+        scene.set_model_transform(model_index=idx1, rot_z=90, pivot="origin")
+
+        overlaps = scene.find_overlaps()
+        self.assertEqual(len(overlaps), 1)
+        entry = overlaps[0]
+        self.assertEqual(entry["model_a"], 0)
+        self.assertEqual(entry["model_b"], 1)
+        self.assertEqual(entry["voxel_count"], 8)
+        self.assertEqual(entry["world_bounds"], ((1, 1, 1), (2, 2, 2)))
+        self.assertEqual(entry["local_bounds_a"], ((1, 1, 1), (2, 2, 2)))
+        self.assertEqual(entry["local_bounds_b"], ((0, 0, 0), (1, 1, 1)))
+
+        self.assertEqual(len(scene.find_overlaps(model_index=1)), 1)
+
+        scene.set_layer(1, hidden=True)
+        self.assertEqual(scene.find_overlaps(), [])
+        self.assertEqual(len(scene.find_overlaps(include_hidden=True)), 1)
+
+        scene.set_layer(1, hidden=False)
+        scene.set_model_transform(model_index=1, hidden=True)
+        self.assertEqual(scene.find_overlaps(), [])
+        self.assertEqual(len(scene.find_overlaps(include_hidden=True)), 1)
 
 
 if __name__ == "__main__":

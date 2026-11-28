@@ -83,7 +83,7 @@ uvx --from . magicavoxel-mcp --help
 
 ## Tools
 
-The server exposes 49 tools. Model names are bare names inside `VOX_DIR` (without paths; `.vox` extension is optional). Model editing and inspection tools accept an optional `model_index` (0-based, defaulting to `0`) to target individual models inside a multi-model `.vox` file.
+The server exposes 52 tools. Model names are bare names inside `VOX_DIR` (without paths; `.vox` extension is optional). Model editing and inspection tools accept an optional `model_index` (0-based, defaulting to `0`) to target individual models inside a multi-model `.vox` file.
 
 - **Models:** `create_voxel_model`, `read_voxel_model`, `get_model_info`, `list_models`, `copy_model`, `delete_model`, `take_snapshot`
 - **Multi-Model & Scene Graph:** `list_scene_models`, `add_scene_model`, `duplicate_scene_model`, `remove_scene_model`, `set_model_transform`, `set_layer`
@@ -92,7 +92,7 @@ The server exposes 49 tools. Model names are bare names inside `VOX_DIR` (withou
 - **Booleans:** `union_models`, `subtract_region`, `intersect_region`
 - **Morphology & Resizing:** `dilate`, `erode`, `shell`, `invert`, `flood_fill`, `shrink`, `scale_model`, `repeat_pattern`
 - **Colour & Palette:** `get_palette`, `set_palette_color`, `set_palette_colors`, `replace_color`, `randomize_colors`, `apply_noise`, `optimize_palette`
-- **Analysis:** `find_connected_components`, `get_surface_voxels`
+- **Analysis:** `find_connected_components`, `get_surface_voxels`, `find_voxels`, `get_slice`, `check_scene_overlaps`
 
 ## Notes
 
@@ -100,7 +100,8 @@ The server exposes 49 tools. Model names are bare names inside `VOX_DIR` (withou
 - **Grid limits:** Coordinates inside each model are `0-255` per axis. Voxels outside `0-255` are clipped and reported. Single models and operations are capped at `4,194,304` voxels (`2^22`).
 - **Palette:** Color index `0` is empty; `1-255` are palette entries shared across all models in a file. New models start with `1` white, `2` red, `3` green, `4` blue, `5` yellow, `6` magenta, `7` cyan, and `8-255` grayscale.
 - **Atomic writes & safety:** All `.vox` reads/writes/copies/deletes and snapshot PNG renders write via temporary files + atomic `os.replace` (with Windows sharing-violation retries) and are serialized per normalized file path to prevent lost updates and race conditions. `create_voxel_model`, `copy_model`, and `take_snapshot` refuse to overwrite existing files unless `overwrite: true` is passed. Filenames are confined to `VOX_DIR`.
-- **Snapshots:** `take_snapshot` writes a backup `.vox` and 6 depth-shaded orthographic PNG views (`front`, `back`, `left`, `right`, `top`, `bottom`) into `EXPORT_DIR`. By default it renders the full composed scene (respecting `nTRN` transforms, rotations, and layer/object visibility); pass `model_index` to render a single model.
+- **Snapshots:** `take_snapshot` writes a backup `.vox` (optional via `save_vox: false`) and orthographic PNG views (`front`, `back`, `left`, `right`, `top`, `bottom`, customizable via `angles`) into `EXPORT_DIR`, with `shading` (`"depth"` or `"flat"`) and optional integer `scale`. By default it renders the full composed scene (respecting `nTRN` transforms, rotations, and layer/object visibility); pass `model_index` to render a single model.
+- **Targeted inspection & colour replacement:** `find_voxels` searches voxels by colour, surface exposure, and region bounds (capped by `limit`); `get_slice` returns an ASCII 2D colour-index slice (`64x64` max span); `check_scene_overlaps` reports world-space overlaps and local bounds across placed scene models; `replace_color` accepts optional `x1..z2` region bounds and `surface_only`.
 - **Multi-model & MagicaVoxel scene preservation:** Multi-model files can be created, inspected, and edited via `model_index` and the scene tools (`add_scene_model`, `duplicate_scene_model`, `remove_scene_model`, `set_model_transform`, `set_layer`, `list_scene_models`). Existing scene graph nodes (`nTRN`, `nGRP`, `nSHP`), layers (`LAYR`), materials (`MATL`), and cameras are preserved; scene transforms are adjusted automatically when any non-animated model changes size or `shrink` moves its voxels, and `optimize_palette` renumbers colours across all models and `MATL` chunks together.
 
 ## Tests

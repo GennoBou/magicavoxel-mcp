@@ -16,6 +16,7 @@ from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
 from magicavoxel_mcp.vox_utils import (
+    SNAPSHOT_ANGLES,
     VoxScene,
     VoxelModel,
     atomic_write_bytes,
@@ -36,10 +37,11 @@ Edits MagicaVoxel .vox models and multi-model scenes in the server's vox folder.
 - Filenames are bare names inside the vox folder, without paths.
 - Files can hold multiple voxel models arranged in a MagicaVoxel scene graph; pass model_index (default 0) to target a specific model.
 - Use add_scene_model, duplicate_scene_model, remove_scene_model, set_model_transform, set_layer, and list_scene_models to compose parts, positions, 90-degree rotations, names, and layers.
+- Concurrent tool calls on the same .vox file are safely serialized per file path by the server; for multiple voxel, box, or palette edits on one model, prefer the batch tools (place_voxels, fill_boxes, set_palette_colors) to apply edits in a single atomic save.
 - Tools that create files (create_voxel_model, copy_model, take_snapshot) refuse to replace an existing file unless overwrite is true.
 - Default palette for new models: 1 white, 2 red, 3 green, 4 blue, 5 yellow, 6 magenta, 7 cyan, 8-255 a grey ramp (index i is grey level i). Use set_palette_color for your own colours.
-- To check a result visually, call take_snapshot and look at the PNG renders it lists. By default it renders the composed scene (respecting transforms and visibility); pass model_index to render a single model.
-- For multiple voxel placements, boxes, or palette entries on the same file, prefer the batch tools (place_voxels, fill_boxes, set_palette_colors) to apply edits in a single atomic save."""
+- Use find_voxels (colour, surface_only, and region filters with limit), get_slice (2D colour cross-sections), and check_scene_overlaps (world-space part intersections) to inspect models before editing, and replace_color with optional x1..z2 and surface_only to recolour exposed surfaces cleanly.
+- To check a result visually, call take_snapshot and look at the PNG renders it lists. By default it renders the composed scene (respecting transforms and visibility); pass model_index for one model, angles to select views, save_vox=false to skip the backup .vox, shading='flat' for exact palette colours, or scale to enlarge small views."""
 
 _vox_dir: Path | None = None
 _export_dir: Path | None = None
@@ -109,7 +111,11 @@ def _reserve_auto_snapshot(export_dir: Path, base_prefix: str) -> Iterator[tuple
         while True:
             target_path = (export_dir / f"{candidate}.vox").resolve()
             key = os.path.normcase(str(target_path))
-            if key not in _RESERVED_SNAPSHOT_KEYS and not target_path.exists():
+            if (
+                key not in _RESERVED_SNAPSHOT_KEYS
+                and not target_path.exists()
+                and not any(export_dir.glob(f"{candidate}_*.png"))
+            ):
                 _RESERVED_SNAPSHOT_KEYS.add(key)
                 break
             candidate = f"{base}_{counter}"
@@ -300,6 +306,7 @@ PARAM_LIMITS = {
             "target_x",
             "target_y",
             "target_z",
+            "index",
             "color_index",
             "old_color",
             "new_color",
@@ -334,6 +341,8 @@ PARAM_LIMITS = {
     "iterations": (1, 64),
     "min_index": (1, 255),
     "max_index": (1, 255),
+    "limit": (1, 2000),
+    "scale": (1, 16),
 }
 
 
@@ -559,7 +568,7 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="replace_color",
-        description="Replace all voxels of one color with another color in a model; reports how many changed",
+        description="Replace matching voxels of one color with another color in a model, optionally limited to a region and/or exposed surface voxels; reports how many changed",
         input_schema={
             "type": "object",
             "properties": {
@@ -567,6 +576,13 @@ TOOLS: list[types.Tool] = with_limits([
                 "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "old_color": {"type": "integer", "description": "Color index to replace (0-255)"},
                 "new_color": {"type": "integer", "description": "New color index (0-255; 0 removes the voxels)"},
+                "x1": {"type": "integer", "description": "Optional start X coordinate of region"},
+                "y1": {"type": "integer", "description": "Optional start Y coordinate of region"},
+                "z1": {"type": "integer", "description": "Optional start Z coordinate of region"},
+                "x2": {"type": "integer", "description": "Optional end X coordinate of region"},
+                "y2": {"type": "integer", "description": "Optional end Y coordinate of region"},
+                "z2": {"type": "integer", "description": "Optional end Z coordinate of region"},
+                "surface_only": {"type": "boolean", "description": "Only replace voxels with at least one exposed face", "default": False},
             },
             "required": ["filename", "old_color", "new_color"],
         },
@@ -636,14 +652,24 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="take_snapshot",
-        description="Snapshot a model or composed scene into the export folder: a backup .vox copy plus depth-shaded PNG views from 6 sides (front from -Y, back, left from -X, right, top from +Z, bottom). Renders the full composed scene by default, or a single model when model_index is provided.",
+        description="Snapshot a model or composed scene into the export folder: an optional backup .vox copy plus orthographic PNG views from selected or all 6 sides (front from -Y, back, left from -X, right, top from +Z, bottom). Renders the full composed scene by default, or a single model when model_index is provided.",
         input_schema={
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file to snapshot"},
                 "model_index": {"type": "integer", "description": "Optional 0-based model index to render alone; omits to render the full composed scene"},
                 "snapshot_name": {"type": "string", "description": "Optional name for the snapshot (without .vox). If not provided, uses timestamp"},
-                "overwrite": {"type": "boolean", "description": "Replace the target if it already exists (default: refuse)", "default": False},
+                "overwrite": {"type": "boolean", "description": "Replace target files if they already exist (default: refuse)", "default": False},
+                "angles": {
+                    "type": "array",
+                    "description": "Subset of views to render (default: all 6 sides)",
+                    "minItems": 1,
+                    "maxItems": 6,
+                    "items": {"type": "string", "enum": ["front", "back", "left", "right", "top", "bottom"]},
+                },
+                "save_vox": {"type": "boolean", "description": "Write a backup .vox copy alongside the PNG views (default: true)", "default": True},
+                "shading": {"type": "string", "enum": ["depth", "flat"], "description": "Shading mode: 'depth' shades by distance; 'flat' renders exact palette colours", "default": "depth"},
+                "scale": {"type": "integer", "description": "Optional integer pixel scale per voxel (1-16; default auto-scales to ~512px)"},
             },
             "required": ["filename"],
         },
@@ -1150,6 +1176,60 @@ TOOLS: list[types.Tool] = with_limits([
             "required": ["filename", "colors"],
         },
     ),
+    types.Tool(
+        name="find_voxels",
+        description="Search voxels in a model by optional color_index, surface_only exposure, and x1..z2 region bounds, returning total count, bounds, color breakdown, and up to limit coordinates",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
+                "color_index": {"type": "integer", "description": "Optional palette color index to filter (1-255)", "minimum": 1, "maximum": 255},
+                "surface_only": {"type": "boolean", "description": "Only return voxels with at least one exposed face", "default": False},
+                "x1": {"type": "integer", "description": "Optional start X coordinate"},
+                "y1": {"type": "integer", "description": "Optional start Y coordinate"},
+                "z1": {"type": "integer", "description": "Optional start Z coordinate"},
+                "x2": {"type": "integer", "description": "Optional end X coordinate"},
+                "y2": {"type": "integer", "description": "Optional end Y coordinate"},
+                "z2": {"type": "integer", "description": "Optional end Z coordinate"},
+                "limit": {"type": "integer", "description": "Maximum number of coordinates to return (1-2000)", "default": 200},
+            },
+            "required": ["filename"],
+        },
+    ),
+    types.Tool(
+        name="get_slice",
+        description="Return a 2D cross-section grid of palette color indices at axis=index (auto-trimmed to occupied bounds when x1..z2 are omitted; maximum 64x64 span)",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
+                "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "Slice plane axis ('y' gives front X-by-Z view, 'x' gives Y-by-Z, 'z' gives X-by-Y)"},
+                "index": {"type": "integer", "description": "Slice coordinate along the chosen axis (0-255)"},
+                "x1": {"type": "integer", "description": "Optional start X coordinate"},
+                "y1": {"type": "integer", "description": "Optional start Y coordinate"},
+                "z1": {"type": "integer", "description": "Optional start Z coordinate"},
+                "x2": {"type": "integer", "description": "Optional end X coordinate"},
+                "y2": {"type": "integer", "description": "Optional end Y coordinate"},
+                "z2": {"type": "integer", "description": "Optional end Z coordinate"},
+            },
+            "required": ["filename", "axis", "index"],
+        },
+    ),
+    types.Tool(
+        name="check_scene_overlaps",
+        description="Detect world-space voxel overlaps between placed models in a multi-model scene, reporting overlap count, world bounds, and local bounds per model",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "Optional 0-based model index to check only pairs involving this model"},
+                "include_hidden": {"type": "boolean", "description": "Include hidden models and hidden layers in overlap checks", "default": False},
+            },
+            "required": ["filename"],
+        },
+    ),
 ])
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {tool.name: tool.input_schema for tool in TOOLS}
@@ -1330,9 +1410,20 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[types.TextConte
         model_index = arguments.get("model_index", 0)
         old_color = arguments["old_color"]
         new_color = arguments["new_color"]
+        surface_only = arguments.get("surface_only", False)
 
         filepath, scene, model = _load_scene_and_model(filename, model_index)
-        replaced = model.replace_color(old_color, new_color)
+        replaced = model.replace_color(
+            old_color,
+            new_color,
+            x1=arguments.get("x1"),
+            y1=arguments.get("y1"),
+            z1=arguments.get("z1"),
+            x2=arguments.get("x2"),
+            y2=arguments.get("y2"),
+            z2=arguments.get("z2"),
+            surface_only=surface_only,
+        )
         return save(filepath, scene, model, f"Replaced color {old_color} with {new_color} on {replaced} voxel(s) in model {model_index}")
 
     elif name == "get_voxel":
@@ -1774,6 +1865,89 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[types.TextConte
             )
         return save(filepath, scene, model, f"Set {len(colors)} palette color(s)")
 
+    elif name == "find_voxels":
+        filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
+        _, _, model = _load_scene_and_model(filename, model_index)
+        res = model.find_voxels(
+            color_index=arguments.get("color_index"),
+            surface_only=arguments.get("surface_only", False),
+            x1=arguments.get("x1"),
+            y1=arguments.get("y1"),
+            z1=arguments.get("z1"),
+            x2=arguments.get("x2"),
+            y2=arguments.get("y2"),
+            z2=arguments.get("z2"),
+            limit=arguments.get("limit", 200),
+        )
+        total = res["total_count"]
+        if total == 0:
+            return [types.TextContent(type="text", text=f"No matching voxels found in model {model_index}")]
+        lines = [
+            f"Found {total} matching voxel(s) in model {model_index} (bounds {res['bounds'][0]} to {res['bounds'][1]})",
+            "Colours: " + ", ".join(f"{c}: {n}" for c, n in res["color_counts"].items()),
+        ]
+        entries = [f"({x},{y},{z})={c}" for x, y, z, c in res["voxels"]]
+        for i in range(0, len(entries), 8):
+            lines.append("  " + " ".join(entries[i:i + 8]))
+        if res["truncated"]:
+            lines.append(f"... truncated to {len(res['voxels'])} of {total} voxels (increase limit or narrow region)")
+        return [types.TextContent(type="text", text="\n".join(lines))]
+
+    elif name == "get_slice":
+        filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
+        axis = arguments["axis"]
+        index = arguments["index"]
+        _, _, model = _load_scene_and_model(filename, model_index)
+        res = model.get_slice(
+            axis=axis,
+            index=index,
+            x1=arguments.get("x1"),
+            y1=arguments.get("y1"),
+            z1=arguments.get("z1"),
+            x2=arguments.get("x2"),
+            y2=arguments.get("y2"),
+            z2=arguments.get("z2"),
+        )
+        if res["voxel_count"] == 0:
+            return [types.TextContent(type="text", text=f"Slice {axis}={index} in model {model_index} is empty")]
+        c_lo, c_hi = res["col_range"]
+        r_lo, r_hi = res["row_range"]
+        max_col = max(c for _, row in res["rows"] for c in row)
+        cell_w = max(1, len(str(max_col)))
+        lines = [
+            f"Slice {axis}={index} in model {model_index}: {res['voxel_count']} voxel(s), "
+            f"{res['col_axis']}={c_lo}..{c_hi}, {res['row_axis']}={r_lo}..{r_hi}"
+        ]
+        for r, row in res["rows"]:
+            cells = " ".join(("." if c == 0 else str(c)).rjust(cell_w) for c in row)
+            lines.append(f"{res['row_axis']}={r:>3}: {cells}")
+        return [types.TextContent(type="text", text="\n".join(lines))]
+
+    elif name == "check_scene_overlaps":
+        filename = arguments["filename"]
+        model_index = arguments.get("model_index")
+        include_hidden = arguments.get("include_hidden", False)
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        scene = read_vox_scene(filepath)
+        overlaps = scene.find_overlaps(model_index=model_index, include_hidden=include_hidden)
+        if not overlaps:
+            return [types.TextContent(type="text", text=f"No world-space voxel overlaps found in '{filename}'")]
+        lines = [f"Found {len(overlaps)} overlapping model pair(s) in '{filename}':"]
+        for entry in overlaps:
+            label_a = f" '{entry['name_a']}'" if entry["name_a"] else ""
+            label_b = f" '{entry['name_b']}'" if entry["name_b"] else ""
+            lines.append(
+                f"  - model [{entry['model_a']}]{label_a} <-> model [{entry['model_b']}]{label_b}: "
+                f"{entry['voxel_count']} voxel(s), world bounds {entry['world_bounds'][0]} to {entry['world_bounds'][1]}, "
+                f"model {entry['model_a']} local bounds {entry['local_bounds_a'][0]} to {entry['local_bounds_a'][1]}, "
+                f"model {entry['model_b']} local bounds {entry['local_bounds_b'][0]} to {entry['local_bounds_b'][1]}"
+            )
+        return [types.TextContent(type="text", text="\n".join(lines))]
+
     else:
         raise ValueError(f"Unknown tool: {name}")
 
@@ -1809,6 +1983,19 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         filename = arguments["filename"]
         model_index = arguments.get("model_index")
         snapshot_name = arguments.get("snapshot_name")
+        save_vox = arguments.get("save_vox", True)
+        shading = arguments.get("shading", "depth")
+        scale = arguments.get("scale")
+        raw_angles = arguments.get("angles")
+        angles = list(dict.fromkeys(raw_angles)) if raw_angles is not None else list(SNAPSHOT_ANGLES)
+        for angle in angles:
+            if angle not in SNAPSHOT_ANGLES:
+                raise ValueError(f"Unknown snapshot angle {angle!r}; expected one of {', '.join(SNAPSHOT_ANGLES)}")
+        if shading not in ("depth", "flat"):
+            raise ValueError(f"Shading must be 'depth' or 'flat', not {shading!r}")
+        if scale is not None and (isinstance(scale, bool) or not isinstance(scale, int) or not 1 <= scale <= 16):
+            raise ValueError(f"Scale {scale!r} must be an integer between 1 and 16")
+
         base_prefix = model_name(filename)
         explicit_snap = model_name(snapshot_name) if snapshot_name else None
 
@@ -1823,13 +2010,29 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         export_dir = get_export_dir().resolve()
 
         def _finish_snapshot(snap_stem: str, target_path: Path) -> list[types.TextContent]:
-            atomic_write_bytes(target_path, raw)
+            if save_vox:
+                atomic_write_bytes(target_path, raw)
             image_base_path = export_dir / snap_stem
             if single_model is not None:
-                image_results = render_model_all_angles(single_model, image_base_path)
+                image_results = render_model_all_angles(
+                    single_model,
+                    image_base_path,
+                    angles=angles,
+                    shading=shading,
+                    scale=scale,
+                )
             else:
-                image_results = render_scene_all_angles(scene, image_base_path)
-            result_text = f"Snapshot saved as {target_path}"
+                image_results = render_scene_all_angles(
+                    scene,
+                    image_base_path,
+                    angles=angles,
+                    shading=shading,
+                    scale=scale,
+                )
+            if save_vox:
+                result_text = f"Snapshot saved as {target_path}"
+            else:
+                result_text = f"Snapshot '{snap_stem}' rendered to {export_dir} (backup .vox skipped)"
             if image_results:
                 result_text += f"\nImages saved from {len(image_results)} angles:"
                 for angle, img_path in image_results.items():
@@ -1842,12 +2045,17 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
             target_path = (export_dir / f"{explicit_snap}.vox").resolve()
             if target_path.parent != export_dir:
                 raise ValueError(f"Invalid snapshot name {snapshot_name!r}")
-            with _PATH_LOCKS.lock(target_path):
-                refuse_overwrite(target_path, arguments)
+            png_paths = [(export_dir / f"{explicit_snap}_{angle}.png").resolve() for angle in angles]
+            with _PATH_LOCKS.lock(target_path, *png_paths):
+                if save_vox:
+                    refuse_overwrite(target_path, arguments)
+                for png_path in png_paths:
+                    refuse_overwrite(png_path, arguments)
                 return _finish_snapshot(explicit_snap, target_path)
 
         with _reserve_auto_snapshot(export_dir, base_prefix) as (auto_snap, target_path):
-            with _PATH_LOCKS.lock(target_path):
+            png_paths = [(export_dir / f"{auto_snap}_{angle}.png").resolve() for angle in angles]
+            with _PATH_LOCKS.lock(target_path, *png_paths):
                 return _finish_snapshot(auto_snap, target_path)
 
     if name == "delete_model":

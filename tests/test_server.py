@@ -50,7 +50,7 @@ class ServerTests(unittest.TestCase):
     def test_tools_and_basic_edit(self):
         async def steps(s):
             tools = (await s.list_tools()).tools
-            self.assertEqual(len(tools), 49)
+            self.assertEqual(len(tools), 52)
             fill = next(t for t in tools if t.name == "fill_box")
             self.assertEqual(fill.input_schema["properties"]["x1"]["maximum"], 255)
 
@@ -392,6 +392,100 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(scene.models[1].get_voxel(1, 1, 1), 0)
         self.assertEqual(scene.palette[10], (12, 34, 56, 255))
         self.assertEqual(scene.palette[11], (78, 90, 123, 200))
+
+    def test_inspection_tools_and_targeted_replace_color(self):
+        async def steps(s):
+            await s.call_tool("create_voxel_model", {"filename": "inspect", "width": 4, "depth": 4, "height": 4})
+            await s.call_tool("fill_box", {"filename": "inspect", "x1": 0, "y1": 0, "z1": 0, "x2": 2, "y2": 2, "z2": 2, "color_index": 2})
+            await s.call_tool("add_scene_model", {"filename": "inspect", "name": "sleeve", "width": 2, "depth": 2, "height": 2, "pos_x": 2, "pos_y": 2, "pos_z": 2})
+            await s.call_tool("fill_box", {"filename": "inspect", "model_index": 1, "x1": 0, "y1": 0, "z1": 0, "x2": 1, "y2": 1, "z2": 1, "color_index": 3})
+
+            found = await s.call_tool(
+                "find_voxels",
+                {"filename": "inspect", "color_index": 2, "surface_only": True, "z1": 0, "z2": 2},
+            )
+            self.assertFalse(found.is_error, found.content[0].text)
+            self.assertIn("Found 26 matching voxel(s)", found.content[0].text)
+
+            sliced = await s.call_tool("get_slice", {"filename": "inspect", "axis": "y", "index": 1})
+            self.assertFalse(sliced.is_error, sliced.content[0].text)
+            self.assertIn("Slice y=1 in model 0: 9 voxel(s)", sliced.content[0].text)
+
+            overlaps = await s.call_tool("check_scene_overlaps", {"filename": "inspect"})
+            self.assertFalse(overlaps.is_error, overlaps.content[0].text)
+            self.assertIn("1 voxel(s)", overlaps.content[0].text)
+            self.assertIn("world bounds (2, 2, 2) to (2, 2, 2)", overlaps.content[0].text)
+
+            replaced = await s.call_tool(
+                "replace_color",
+                {"filename": "inspect", "old_color": 2, "new_color": 5, "z1": 0, "z2": 2, "surface_only": True},
+            )
+            self.assertFalse(replaced.is_error, replaced.content[0].text)
+            self.assertIn("26 voxel(s)", replaced.content[0].text)
+
+        self.run_session(steps)
+        scene = read_vox_scene(self.vox_dir / "inspect.vox")
+        self.assertEqual(scene.models[0].get_voxel(1, 1, 1), 2)
+        self.assertEqual(scene.models[0].get_voxel(0, 0, 0), 5)
+
+    def test_snapshot_options_and_save_vox_false_safety(self):
+        async def steps(s):
+            await s.call_tool("create_voxel_model", {"filename": "views", "width": 4, "depth": 4, "height": 4})
+            await s.call_tool("set_palette_color", {"filename": "views", "color_index": 2, "r": 210, "g": 40, "b": 60})
+            await s.call_tool("place_voxel", {"filename": "views", "x": 0, "y": 2, "z": 0, "color_index": 2})
+
+            snap = await s.call_tool(
+                "take_snapshot",
+                {
+                    "filename": "views",
+                    "snapshot_name": "lite",
+                    "angles": ["front", "left"],
+                    "save_vox": False,
+                    "shading": "flat",
+                    "scale": 3,
+                },
+            )
+            self.assertFalse(snap.is_error, snap.content[0].text)
+            self.assertIn("backup .vox skipped", snap.content[0].text)
+            self.assertIn("2 angles", snap.content[0].text)
+
+            again = await s.call_tool(
+                "take_snapshot",
+                {
+                    "filename": "views",
+                    "snapshot_name": "lite",
+                    "angles": ["front"],
+                    "save_vox": False,
+                    "overwrite": False,
+                },
+            )
+            self.assertTrue(again.is_error)
+            self.assertIn("overwrite", again.content[0].text)
+
+            auto_results = await asyncio.gather(
+                *[
+                    s.call_tool(
+                        "take_snapshot",
+                        {"filename": "views", "angles": ["front"], "save_vox": False, "shading": "flat"},
+                    )
+                    for _ in range(3)
+                ]
+            )
+            for res in auto_results:
+                self.assertFalse(res.is_error, res.content[0].text)
+
+        self.run_session(steps)
+        from PIL import Image
+
+        self.assertFalse((self.export_dir / "lite.vox").exists())
+        self.assertTrue((self.export_dir / "lite_front.png").exists())
+        self.assertTrue((self.export_dir / "lite_left.png").exists())
+        self.assertFalse((self.export_dir / "lite_back.png").exists())
+        img = Image.open(self.export_dir / "lite_front.png")
+        self.assertEqual(img.size, (3, 3))
+        self.assertEqual(img.getpixel((0, 0)), (210, 40, 60, 255))
+        self.assertEqual(len(list(self.export_dir.glob("views_snapshot_*.vox"))), 0)
+        self.assertEqual(len(list(self.export_dir.glob("views_snapshot_*_front.png"))), 3)
 
 
 if __name__ == "__main__":
