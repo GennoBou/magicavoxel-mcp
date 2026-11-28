@@ -83,15 +83,15 @@ uvx --from . magicavoxel-mcp --help
 
 ## Tools
 
-The server exposes 46 tools. Model names are bare names inside `VOX_DIR` (without paths; `.vox` extension is optional). Model editing and inspection tools accept an optional `model_index` (0-based, defaulting to `0`) to target individual models inside a multi-model `.vox` file.
+The server exposes 49 tools. Model names are bare names inside `VOX_DIR` (without paths; `.vox` extension is optional). Model editing and inspection tools accept an optional `model_index` (0-based, defaulting to `0`) to target individual models inside a multi-model `.vox` file.
 
 - **Models:** `create_voxel_model`, `read_voxel_model`, `get_model_info`, `list_models`, `copy_model`, `delete_model`, `take_snapshot`
 - **Multi-Model & Scene Graph:** `list_scene_models`, `add_scene_model`, `duplicate_scene_model`, `remove_scene_model`, `set_model_transform`, `set_layer`
-- **Voxels & Regions:** `place_voxel`, `remove_voxel`, `get_voxel`, `fill_box`, `clear_region`, `copy_region`, `rotate_region`, `mirror_region`, `extrude_region`
+- **Voxels & Regions:** `place_voxel`, `place_voxels`, `remove_voxel`, `get_voxel`, `fill_box`, `fill_boxes`, `clear_region`, `copy_region`, `rotate_region`, `mirror_region`, `extrude_region`
 - **Shapes:** `create_sphere`, `create_cylinder`, `create_pyramid`, `create_torus`, `create_cone`
 - **Booleans:** `union_models`, `subtract_region`, `intersect_region`
 - **Morphology & Resizing:** `dilate`, `erode`, `shell`, `invert`, `flood_fill`, `shrink`, `scale_model`, `repeat_pattern`
-- **Colour & Palette:** `get_palette`, `set_palette_color`, `replace_color`, `randomize_colors`, `apply_noise`, `optimize_palette`
+- **Colour & Palette:** `get_palette`, `set_palette_color`, `set_palette_colors`, `replace_color`, `randomize_colors`, `apply_noise`, `optimize_palette`
 - **Analysis:** `find_connected_components`, `get_surface_voxels`
 
 ## Notes
@@ -99,7 +99,7 @@ The server exposes 46 tools. Model names are bare names inside `VOX_DIR` (withou
 - **Z-up coordinate system (MagicaVoxel standard):** `X` is width, `Y` is depth, and **`Z` is up**. Shapes rise along `+Z` by default, and `create_voxel_model` maps `width`/`depth`/`height` to `X`/`Y`/`Z`.
 - **Grid limits:** Coordinates inside each model are `0-255` per axis. Voxels outside `0-255` are clipped and reported. Single models and operations are capped at `4,194,304` voxels (`2^22`).
 - **Palette:** Color index `0` is empty; `1-255` are palette entries shared across all models in a file. New models start with `1` white, `2` red, `3` green, `4` blue, `5` yellow, `6` magenta, `7` cyan, and `8-255` grayscale.
-- **Atomic writes & safety:** Edits validate before writing to a temporary file and replacing the target atomically. `create_voxel_model`, `copy_model`, and `take_snapshot` refuse to overwrite existing files unless `overwrite: true` is passed. Filenames are confined to `VOX_DIR`.
+- **Atomic writes & safety:** All `.vox` reads/writes/copies/deletes and snapshot PNG renders write via temporary files + atomic `os.replace` (with Windows sharing-violation retries) and are serialized per normalized file path to prevent lost updates and race conditions. `create_voxel_model`, `copy_model`, and `take_snapshot` refuse to overwrite existing files unless `overwrite: true` is passed. Filenames are confined to `VOX_DIR`.
 - **Snapshots:** `take_snapshot` writes a backup `.vox` and 6 depth-shaded orthographic PNG views (`front`, `back`, `left`, `right`, `top`, `bottom`) into `EXPORT_DIR`. By default it renders the full composed scene (respecting `nTRN` transforms, rotations, and layer/object visibility); pass `model_index` to render a single model.
 - **Multi-model & MagicaVoxel scene preservation:** Multi-model files can be created, inspected, and edited via `model_index` and the scene tools (`add_scene_model`, `duplicate_scene_model`, `remove_scene_model`, `set_model_transform`, `set_layer`, `list_scene_models`). Existing scene graph nodes (`nTRN`, `nGRP`, `nSHP`), layers (`LAYR`), materials (`MATL`), and cameras are preserved; scene transforms are adjusted automatically when any non-animated model changes size or `shrink` moves its voxels, and `optimize_palette` renumbers colours across all models and `MATL` chunks together.
 

@@ -50,7 +50,7 @@ class ServerTests(unittest.TestCase):
     def test_tools_and_basic_edit(self):
         async def steps(s):
             tools = (await s.list_tools()).tools
-            self.assertEqual(len(tools), 46)
+            self.assertEqual(len(tools), 49)
             fill = next(t for t in tools if t.name == "fill_box")
             self.assertEqual(fill.input_schema["properties"]["x1"]["maximum"], 255)
 
@@ -324,6 +324,74 @@ class ServerTests(unittest.TestCase):
             self.run_session(steps)
             scene = read_vox_scene(upper)
             self.assertEqual(len(scene.models[0].voxels), 8)
+
+    def test_batch_editing_tools(self):
+        async def steps(s):
+            await s.call_tool("create_voxel_model", {"filename": "batch", "width": 8, "depth": 8, "height": 8})
+            await s.call_tool("add_scene_model", {"filename": "batch", "name": "part", "width": 4, "depth": 4, "height": 4})
+
+            pv = await s.call_tool(
+                "place_voxels",
+                {
+                    "filename": "batch",
+                    "voxels": [
+                        {"x": 0, "y": 0, "z": 0, "color_index": 2},
+                        {"x": 1, "y": 0, "z": 0, "color_index": 3},
+                        {"x": 0, "y": 0, "z": 0, "color_index": 4},
+                        {"x": 1, "y": 0, "z": 0, "color_index": 0},
+                        {"x": 2, "y": 1, "z": 3},
+                    ],
+                },
+            )
+            self.assertFalse(pv.is_error, pv.content[0].text)
+
+            fb = await s.call_tool(
+                "fill_boxes",
+                {
+                    "filename": "batch",
+                    "model_index": 1,
+                    "boxes": [
+                        {"x1": 0, "y1": 0, "z1": 0, "x2": 2, "y2": 2, "z2": 2, "color_index": 5},
+                        {"x1": 1, "y1": 1, "z1": 1, "x2": 1, "y2": 1, "z2": 1, "color_index": 0},
+                    ],
+                },
+            )
+            self.assertFalse(fb.is_error, fb.content[0].text)
+
+            sp = await s.call_tool(
+                "set_palette_colors",
+                {
+                    "filename": "batch",
+                    "colors": [
+                        {"color_index": 10, "r": 12, "g": 34, "b": 56},
+                        {"color_index": 11, "r": 78, "g": 90, "b": 123, "a": 200},
+                    ],
+                },
+            )
+            self.assertFalse(sp.is_error, sp.content[0].text)
+
+            before_bytes = (self.vox_dir / "batch.vox").read_bytes()
+            empty_err = await s.call_tool("place_voxels", {"filename": "batch", "voxels": []})
+            self.assertTrue(empty_err.is_error)
+            oob_err = await s.call_tool(
+                "place_voxels",
+                {"filename": "batch", "voxels": [{"x": 0, "y": 0, "z": 0, "color_index": 300}]},
+            )
+            self.assertTrue(oob_err.is_error)
+            pal_err = await s.call_tool(
+                "set_palette_colors",
+                {"filename": "batch", "colors": [{"color_index": 0, "r": 1, "g": 2, "b": 3}]},
+            )
+            self.assertTrue(pal_err.is_error)
+            self.assertEqual((self.vox_dir / "batch.vox").read_bytes(), before_bytes)
+
+        self.run_session(steps)
+        scene = read_vox_scene(self.vox_dir / "batch.vox")
+        self.assertEqual(scene.models[0].voxels, {(0, 0, 0): 4, (2, 1, 3): 1})
+        self.assertEqual(len(scene.models[1].voxels), 26)
+        self.assertEqual(scene.models[1].get_voxel(1, 1, 1), 0)
+        self.assertEqual(scene.palette[10], (12, 34, 56, 255))
+        self.assertEqual(scene.palette[11], (78, 90, 123, 200))
 
 
 if __name__ == "__main__":

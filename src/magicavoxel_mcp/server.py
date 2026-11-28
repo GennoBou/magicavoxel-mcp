@@ -38,7 +38,8 @@ Edits MagicaVoxel .vox models and multi-model scenes in the server's vox folder.
 - Use add_scene_model, duplicate_scene_model, remove_scene_model, set_model_transform, set_layer, and list_scene_models to compose parts, positions, 90-degree rotations, names, and layers.
 - Tools that create files (create_voxel_model, copy_model, take_snapshot) refuse to replace an existing file unless overwrite is true.
 - Default palette for new models: 1 white, 2 red, 3 green, 4 blue, 5 yellow, 6 magenta, 7 cyan, 8-255 a grey ramp (index i is grey level i). Use set_palette_color for your own colours.
-- To check a result visually, call take_snapshot and look at the PNG renders it lists. By default it renders the composed scene (respecting transforms and visibility); pass model_index to render a single model."""
+- To check a result visually, call take_snapshot and look at the PNG renders it lists. By default it renders the composed scene (respecting transforms and visibility); pass model_index to render a single model.
+- For multiple voxel placements, boxes, or palette entries on the same file, prefer the batch tools (place_voxels, fill_boxes, set_palette_colors) to apply edits in a single atomic save."""
 
 _vox_dir: Path | None = None
 _export_dir: Path | None = None
@@ -1062,6 +1063,93 @@ TOOLS: list[types.Tool] = with_limits([
             "required": ["filename", "layer_id"],
         },
     ),
+    types.Tool(
+        name="place_voxels",
+        description="Place or remove multiple voxels in a model in a single atomic save (color_index 0 removes a voxel)",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
+                "voxels": {
+                    "type": "array",
+                    "description": "Ordered list of voxel edits to apply",
+                    "minItems": 1,
+                    "maxItems": 65536,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "y": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "z": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "color_index": {"type": "integer", "minimum": 0, "maximum": 255, "default": 1},
+                        },
+                        "required": ["x", "y", "z"],
+                    },
+                },
+            },
+            "required": ["filename", "voxels"],
+        },
+    ),
+    types.Tool(
+        name="fill_boxes",
+        description="Fill or clear multiple axis-aligned boxes in a model in a single atomic save (color_index 0 clears a box)",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
+                "boxes": {
+                    "type": "array",
+                    "description": "Ordered list of axis-aligned box operations to apply",
+                    "minItems": 1,
+                    "maxItems": 1024,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "x1": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "y1": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "z1": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "x2": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "y2": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "z2": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "color_index": {"type": "integer", "minimum": 0, "maximum": 255, "default": 1},
+                        },
+                        "required": ["x1", "y1", "z1", "x2", "y2", "z2"],
+                    },
+                },
+            },
+            "required": ["filename", "boxes"],
+        },
+    ),
+    types.Tool(
+        name="set_palette_colors",
+        description="Set multiple colors in the file's shared palette in a single atomic save",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "colors": {
+                    "type": "array",
+                    "description": "Palette entries to update",
+                    "minItems": 1,
+                    "maxItems": 255,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "color_index": {"type": "integer", "minimum": 1, "maximum": 255},
+                            "r": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "g": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "b": {"type": "integer", "minimum": 0, "maximum": 255},
+                            "a": {"type": "integer", "minimum": 0, "maximum": 255, "default": 255},
+                        },
+                        "required": ["color_index", "r", "g", "b"],
+                    },
+                },
+            },
+            "required": ["filename", "colors"],
+        },
+    ),
 ])
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {tool.name: tool.input_schema for tool in TOOLS}
@@ -1642,6 +1730,49 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[types.TextConte
         if note:
             msg += f"\nNote: {note}"
         return [types.TextContent(type="text", text=msg)]
+
+    elif name == "place_voxels":
+        filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
+        voxels = arguments["voxels"]
+
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
+        for v in voxels:
+            model.set_voxel(v["x"], v["y"], v["z"], v.get("color_index", 1))
+        return save(filepath, scene, model, f"Applied {len(voxels)} voxel edit(s) in model {model_index}")
+
+    elif name == "fill_boxes":
+        filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
+        boxes = arguments["boxes"]
+
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
+        for box in boxes:
+            model.fill_box(
+                box["x1"],
+                box["y1"],
+                box["z1"],
+                box["x2"],
+                box["y2"],
+                box["z2"],
+                box.get("color_index", 1),
+            )
+        return save(filepath, scene, model, f"Applied {len(boxes)} box operation(s) in model {model_index}")
+
+    elif name == "set_palette_colors":
+        filename = arguments["filename"]
+        colors = arguments["colors"]
+
+        filepath, scene, model = _load_scene_and_model(filename, 0)
+        for entry in colors:
+            model.set_palette_color(
+                entry["color_index"],
+                entry["r"],
+                entry["g"],
+                entry["b"],
+                entry.get("a", 255),
+            )
+        return save(filepath, scene, model, f"Set {len(colors)} palette color(s)")
 
     else:
         raise ValueError(f"Unknown tool: {name}")
