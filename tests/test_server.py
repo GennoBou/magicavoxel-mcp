@@ -10,6 +10,9 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from magicavoxel_mcp import server as vox_server
+from magicavoxel_mcp.vox_utils import read_vox_scene
+
 
 class ServerTests(unittest.TestCase):
     """Integration tests over stdio transport."""
@@ -226,6 +229,101 @@ class ServerTests(unittest.TestCase):
         self.run_session(steps)
         self.assertTrue((self.export_dir / "robot_full_front.png").exists())
         self.assertTrue((self.export_dir / "robot_head_front.png").exists())
+
+    def test_concurrent_edits_do_not_lose_updates(self):
+        async def steps(s):
+            await s.call_tool("create_voxel_model", {"filename": "shared", "width": 16, "depth": 16, "height": 16})
+            voxel_calls = [
+                s.call_tool("place_voxel", {"filename": "shared", "x": i, "y": i % 4, "z": i % 3, "color_index": (i % 7) + 1})
+                for i in range(14)
+            ]
+            palette_calls = [
+                s.call_tool("set_palette_color", {"filename": "shared", "color_index": 10 + i, "r": 20 * i, "g": 10 * i, "b": 255 - 15 * i})
+                for i in range(4)
+            ]
+            results = await asyncio.gather(*voxel_calls, *palette_calls)
+            for res in results:
+                self.assertFalse(res.is_error, res.content[0].text)
+
+        self.run_session(steps)
+        scene = read_vox_scene(self.vox_dir / "shared.vox")
+        self.assertEqual(len(scene.models[0].voxels), 14)
+        for i in range(14):
+            self.assertEqual(scene.models[0].voxels[(i, i % 4, i % 3)], (i % 7) + 1)
+        for i in range(4):
+            self.assertEqual(scene.palette[10 + i], (20 * i, 10 * i, 255 - 15 * i, 255))
+
+    def test_concurrent_create_respects_overwrite_false(self):
+        async def steps(s):
+            results = await asyncio.gather(
+                *[s.call_tool("create_voxel_model", {"filename": "once", "overwrite": False}) for _ in range(6)]
+            )
+            successes = [r for r in results if not r.is_error]
+            failures = [r for r in results if r.is_error]
+            self.assertEqual(len(successes), 1)
+            self.assertEqual(len(failures), 5)
+            for fail in failures:
+                self.assertIn("overwrite", fail.content[0].text)
+
+        self.run_session(steps)
+
+    def test_concurrent_auto_snapshots_do_not_collide(self):
+        async def steps(s):
+            await s.call_tool("create_voxel_model", {"filename": "snapper"})
+            await s.call_tool("place_voxel", {"filename": "snapper", "x": 1, "y": 2, "z": 3, "color_index": 2})
+            results = await asyncio.gather(
+                *[s.call_tool("take_snapshot", {"filename": "snapper"}) for _ in range(4)]
+            )
+            for res in results:
+                self.assertFalse(res.is_error, res.content[0].text)
+
+        self.run_session(steps)
+        vox_snaps = sorted(self.export_dir.glob("snapper_snapshot_*.vox"))
+        self.assertEqual(len(vox_snaps), 4)
+        for snap in vox_snaps:
+            self.assertTrue((self.export_dir / f"{snap.stem}_front.png").exists())
+
+    def test_concurrent_cross_union_does_not_deadlock(self):
+        async def steps(s):
+            await s.call_tool("create_voxel_model", {"filename": "alpha"})
+            await s.call_tool("place_voxel", {"filename": "alpha", "x": 0, "y": 0, "z": 0, "color_index": 2})
+            await s.call_tool("create_voxel_model", {"filename": "beta"})
+            await s.call_tool("place_voxel", {"filename": "beta", "x": 1, "y": 0, "z": 0, "color_index": 3})
+
+            tasks = [
+                s.call_tool("union_models", {"target_filename": "alpha", "source_filename": "beta"}),
+                s.call_tool("union_models", {"target_filename": "beta", "source_filename": "alpha"}),
+                s.call_tool("union_models", {"target_filename": "alpha", "source_filename": "beta"}),
+                s.call_tool("union_models", {"target_filename": "beta", "source_filename": "alpha"}),
+            ]
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=15.0)
+            for res in results:
+                self.assertFalse(res.is_error, res.content[0].text)
+
+        self.run_session(steps)
+
+    def test_case_insensitive_lock_keys_serialize_same_file(self):
+        upper = self.vox_dir / "CaseModel.vox"
+        lower = self.vox_dir / "casemodel.vox"
+        if os.name == "nt":
+            self.assertEqual(vox_server._PATH_LOCKS._key(upper), vox_server._PATH_LOCKS._key(lower))
+            async def steps(s):
+                await s.call_tool("create_voxel_model", {"filename": "CaseModel"})
+                results = await asyncio.gather(
+                    *[
+                        s.call_tool(
+                            "place_voxel",
+                            {"filename": "CaseModel" if i % 2 == 0 else "casemodel", "x": i, "y": 0, "z": 0, "color_index": 2},
+                        )
+                        for i in range(8)
+                    ]
+                )
+                for res in results:
+                    self.assertFalse(res.is_error, res.content[0].text)
+
+            self.run_session(steps)
+            scene = read_vox_scene(upper)
+            self.assertEqual(len(scene.models[0].voxels), 8)
 
 
 if __name__ == "__main__":

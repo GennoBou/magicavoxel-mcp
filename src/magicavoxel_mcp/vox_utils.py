@@ -5,6 +5,7 @@ import os
 import random
 import struct
 import tempfile
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1929,9 +1930,8 @@ def _parse_vox_chunks(data: bytes) -> Tuple[int, List[Tuple[bytes, bytes, bytes]
     return version, chunks
 
 
-def read_vox_scene(filepath: Path) -> VoxScene:
-    """Read a .vox file into a VoxScene containing all models and preserved chunks."""
-    data = Path(filepath).read_bytes()
+def parse_vox_scene(data: bytes) -> VoxScene:
+    """Parse raw .vox bytes into a VoxScene containing all models and preserved chunks."""
     version, chunks = _parse_vox_chunks(data)
 
     models: List[VoxelModel] = []
@@ -1980,6 +1980,11 @@ def read_vox_scene(filepath: Path) -> VoxScene:
         layout=layout,
     )
     return scene
+
+
+def read_vox_scene(filepath: Path) -> VoxScene:
+    """Read a .vox file into a VoxScene containing all models and preserved chunks."""
+    return parse_vox_scene(read_bytes_with_retry(filepath))
 
 
 def read_vox_file(filepath: Path, model_index: int = 0) -> VoxelModel:
@@ -2118,18 +2123,61 @@ def _encode_model_chunks(model: VoxelModel, size: Tuple[int, int, int]) -> bytes
     )
 
 
-def _atomic_write_bytes(filepath: Path, data: bytes) -> None:
+_IO_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.05, 0.05, 0.1, 0.1)
+
+
+def _replace_with_retry(src: str | Path, dst: Path) -> None:
+    """Replace dst with src, retrying transient Windows sharing violations."""
+    for delay in _IO_RETRY_DELAYS:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
+def read_bytes_with_retry(filepath: Path) -> bytes:
+    """Read raw bytes from filepath, retrying transient PermissionError."""
+    target = Path(filepath)
+    for delay in _IO_RETRY_DELAYS:
+        try:
+            return target.read_bytes()
+        except PermissionError:
+            time.sleep(delay)
+    return target.read_bytes()
+
+
+def unlink_with_retry(filepath: Path) -> None:
+    """Remove filepath, retrying transient PermissionError."""
+    target = Path(filepath)
+    for delay in _IO_RETRY_DELAYS:
+        try:
+            target.unlink()
+            return
+        except PermissionError:
+            time.sleep(delay)
+    target.unlink()
+
+
+def atomic_write_bytes(filepath: Path, data: bytes) -> None:
     """Write raw bytes to filepath atomically via a temporary file in the same directory."""
     filepath = Path(filepath)
     fd, tmp_path = tempfile.mkstemp(dir=filepath.parent, prefix=f".{filepath.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        os.replace(tmp_path, filepath)
+        _replace_with_retry(tmp_path, filepath)
     except BaseException:
         if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         raise
+
+
+_atomic_write_bytes = atomic_write_bytes
 
 
 def write_vox_scene(filepath: Path, scene: VoxScene) -> Optional[str]:
@@ -2249,11 +2297,20 @@ def _render_voxels_to_image(
     scale = max(1, 256 // max(img_w, img_h))
     img = img.resize((img_w * scale, img_h * scale), Image.NEAREST)
 
+    output_path = Path(output_path)
+    fd, tmp_path = tempfile.mkstemp(dir=output_path.parent, prefix=f".{output_path.name}.", suffix=".tmp")
     try:
-        img.save(output_path, "PNG")
+        with os.fdopen(fd, "wb") as f:
+            img.save(f, "PNG")
+        _replace_with_retry(tmp_path, output_path)
         return True
-    except Exception:
-        return False
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def render_model_to_image(model: VoxelModel, angle: str, output_path: Path) -> bool:

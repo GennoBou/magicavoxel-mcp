@@ -4,10 +4,11 @@ import argparse
 import asyncio
 import os
 import re
-import shutil
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import jsonschema
 import mcp.types as types
@@ -17,9 +18,13 @@ from mcp.server.stdio import stdio_server
 from magicavoxel_mcp.vox_utils import (
     VoxScene,
     VoxelModel,
+    atomic_write_bytes,
+    parse_vox_scene,
+    read_bytes_with_retry,
     read_vox_scene,
     render_model_all_angles,
     render_scene_all_angles,
+    unlink_with_retry,
     write_vox_scene,
 )
 
@@ -37,6 +42,82 @@ Edits MagicaVoxel .vox models and multi-model scenes in the server's vox folder.
 
 _vox_dir: Path | None = None
 _export_dir: Path | None = None
+
+
+class _PathLockEntry:
+    """Reference-counted mutex entry for one normalized filesystem path."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.refcount = 0
+
+
+class _PathLockManager:
+    """Acquire exclusive per-path locks in deterministic sorted order to prevent deadlocks."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._entries: dict[str, _PathLockEntry] = {}
+
+    @staticmethod
+    def _key(path: Path) -> str:
+        return os.path.normcase(str(path.resolve()))
+
+    @contextmanager
+    def lock(self, *paths: Path) -> Iterator[None]:
+        """Acquire locks for all unique paths in sorted order and release them cleanly."""
+        keys = sorted({self._key(p) for p in paths})
+        acquired: list[tuple[str, _PathLockEntry]] = []
+        with self._guard:
+            entries = []
+            for key in keys:
+                entry = self._entries.get(key)
+                if entry is None:
+                    entry = _PathLockEntry()
+                    self._entries[key] = entry
+                entry.refcount += 1
+                entries.append((key, entry))
+        try:
+            for key, entry in entries:
+                entry.lock.acquire()
+                acquired.append((key, entry))
+            yield
+        finally:
+            for _, entry in reversed(acquired):
+                entry.lock.release()
+            with self._guard:
+                for key, entry in entries:
+                    entry.refcount -= 1
+                    if entry.refcount == 0 and self._entries.get(key) is entry:
+                        del self._entries[key]
+
+
+_PATH_LOCKS = _PathLockManager()
+_SNAPSHOT_NAME_GUARD = threading.Lock()
+_RESERVED_SNAPSHOT_KEYS: set[str] = set()
+
+
+@contextmanager
+def _reserve_auto_snapshot(export_dir: Path, base_prefix: str) -> Iterator[tuple[str, Path]]:
+    """Reserve a collision-free auto-generated snapshot name and path in export_dir."""
+    with _SNAPSHOT_NAME_GUARD:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        base = f"{base_prefix}_snapshot_{timestamp}"
+        candidate = base
+        counter = 1
+        while True:
+            target_path = (export_dir / f"{candidate}.vox").resolve()
+            key = os.path.normcase(str(target_path))
+            if key not in _RESERVED_SNAPSHOT_KEYS and not target_path.exists():
+                _RESERVED_SNAPSHOT_KEYS.add(key)
+                break
+            candidate = f"{base}_{counter}"
+            counter += 1
+    try:
+        yield candidate, target_path
+    finally:
+        with _SNAPSHOT_NAME_GUARD:
+            _RESERVED_SNAPSHOT_KEYS.discard(key)
 
 
 def configure_dirs(vox_dir: str | Path | None = None, export_dir: str | Path | None = None) -> None:
@@ -1007,8 +1088,8 @@ def _load_or_init_scene_and_model(filename: str, model_index: int = 0) -> tuple[
     return filepath, scene, scene.get_model(0)
 
 
-def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
-    """Execute one voxel tool call synchronously."""
+def _dispatch_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
+    """Execute one voxel tool call synchronously assuming required path locks are held."""
     if name == "create_voxel_model":
         filename = arguments["filename"]
         width = arguments.get("width", 10)
@@ -1196,68 +1277,6 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         shown = used + [i for i in range(1, 9) if i not in used]
         palette_info = [f"  {i}: RGBA{scene.palette[i]}" + (" (used)" if i in used else "") for i in shown]
         return [types.TextContent(type="text", text=header + "\n" + "\n".join(palette_info))]
-
-    elif name == "delete_model":
-        filename = arguments["filename"]
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-        filepath.unlink()
-        return [types.TextContent(type="text", text=f"Deleted model '{filename}'")]
-
-    elif name == "copy_model":
-        source_filename = arguments["source_filename"]
-        target_filename = arguments["target_filename"]
-
-        source_path = get_vox_path(source_filename)
-        target_path = get_vox_path(target_filename)
-
-        if not source_path.exists():
-            raise FileNotFoundError(f"Source file '{source_filename}' not found")
-        refuse_overwrite(target_path, arguments)
-
-        shutil.copyfile(source_path, target_path)
-        return [types.TextContent(type="text", text=f"Copied '{source_filename}' to '{target_filename}'")]
-
-    elif name == "take_snapshot":
-        filename = arguments["filename"]
-        model_index = arguments.get("model_index")
-        snapshot_name = arguments.get("snapshot_name")
-
-        source_path = get_vox_path(filename)
-        if not source_path.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        if snapshot_name:
-            snapshot_name = model_name(snapshot_name)
-        else:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            snapshot_name = f"{model_name(filename)}_snapshot_{timestamp}"
-
-        export_dir = get_export_dir()
-        target_path = export_dir / f"{snapshot_name}.vox"
-        refuse_overwrite(target_path, arguments)
-
-        scene = read_vox_scene(source_path)
-        if model_index is not None:
-            single_model = scene.get_model(model_index)
-            shutil.copyfile(source_path, target_path)
-            image_base_path = export_dir / snapshot_name
-            image_results = render_model_all_angles(single_model, image_base_path)
-        else:
-            shutil.copyfile(source_path, target_path)
-            image_base_path = export_dir / snapshot_name
-            image_results = render_scene_all_angles(scene, image_base_path)
-
-        result_text = f"Snapshot saved as {target_path}"
-        if image_results:
-            result_text += f"\nImages saved from {len(image_results)} angles:"
-            for angle, img_path in image_results.items():
-                result_text += f"\n  - {angle}: {img_path}"
-        else:
-            result_text += "\nNote: Image rendering requires Pillow (pip install Pillow)"
-
-        return [types.TextContent(type="text", text=result_text)]
 
     elif name == "rotate_region":
         filename = arguments["filename"]
@@ -1626,6 +1645,92 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
 
     else:
         raise ValueError(f"Unknown tool: {name}")
+
+
+def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
+    """Execute one voxel tool call synchronously with per-path mutual exclusion."""
+    if name not in TOOL_SCHEMAS:
+        raise ValueError(f"Unknown tool: {name}")
+
+    if name == "list_models":
+        return _dispatch_tool(name, arguments)
+
+    if name == "copy_model":
+        source_filename = arguments["source_filename"]
+        target_filename = arguments["target_filename"]
+        source_path = get_vox_path(source_filename)
+        target_path = get_vox_path(target_filename)
+        with _PATH_LOCKS.lock(source_path, target_path):
+            if not source_path.exists():
+                raise FileNotFoundError(f"Source file '{source_filename}' not found")
+            refuse_overwrite(target_path, arguments)
+            raw = read_bytes_with_retry(source_path)
+            atomic_write_bytes(target_path, raw)
+            return [types.TextContent(type="text", text=f"Copied '{source_filename}' to '{target_filename}'")]
+
+    if name == "union_models":
+        target_path = get_vox_path(arguments["target_filename"])
+        source_path = get_vox_path(arguments["source_filename"])
+        with _PATH_LOCKS.lock(target_path, source_path):
+            return _dispatch_tool(name, arguments)
+
+    if name == "take_snapshot":
+        filename = arguments["filename"]
+        model_index = arguments.get("model_index")
+        snapshot_name = arguments.get("snapshot_name")
+        base_prefix = model_name(filename)
+        explicit_snap = model_name(snapshot_name) if snapshot_name else None
+
+        source_path = get_vox_path(filename)
+        with _PATH_LOCKS.lock(source_path):
+            if not source_path.exists():
+                raise FileNotFoundError(f"File '{filename}' not found")
+            raw = read_bytes_with_retry(source_path)
+
+        scene = parse_vox_scene(raw)
+        single_model = scene.get_model(model_index) if model_index is not None else None
+        export_dir = get_export_dir().resolve()
+
+        def _finish_snapshot(snap_stem: str, target_path: Path) -> list[types.TextContent]:
+            atomic_write_bytes(target_path, raw)
+            image_base_path = export_dir / snap_stem
+            if single_model is not None:
+                image_results = render_model_all_angles(single_model, image_base_path)
+            else:
+                image_results = render_scene_all_angles(scene, image_base_path)
+            result_text = f"Snapshot saved as {target_path}"
+            if image_results:
+                result_text += f"\nImages saved from {len(image_results)} angles:"
+                for angle, img_path in image_results.items():
+                    result_text += f"\n  - {angle}: {img_path}"
+            else:
+                result_text += "\nNote: Image rendering requires Pillow (pip install Pillow)"
+            return [types.TextContent(type="text", text=result_text)]
+
+        if explicit_snap is not None:
+            target_path = (export_dir / f"{explicit_snap}.vox").resolve()
+            if target_path.parent != export_dir:
+                raise ValueError(f"Invalid snapshot name {snapshot_name!r}")
+            with _PATH_LOCKS.lock(target_path):
+                refuse_overwrite(target_path, arguments)
+                return _finish_snapshot(explicit_snap, target_path)
+
+        with _reserve_auto_snapshot(export_dir, base_prefix) as (auto_snap, target_path):
+            with _PATH_LOCKS.lock(target_path):
+                return _finish_snapshot(auto_snap, target_path)
+
+    if name == "delete_model":
+        filename = arguments["filename"]
+        filepath = get_vox_path(filename)
+        with _PATH_LOCKS.lock(filepath):
+            if not filepath.exists():
+                raise FileNotFoundError(f"File '{filename}' not found")
+            unlink_with_retry(filepath)
+            return [types.TextContent(type="text", text=f"Deleted model '{filename}'")]
+
+    filepath = get_vox_path(arguments["filename"])
+    with _PATH_LOCKS.lock(filepath):
+        return _dispatch_tool(name, arguments)
 
 
 async def on_list_tools(

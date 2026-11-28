@@ -1,11 +1,13 @@
 """Tests for magicavoxel_mcp.vox_utils covering format, geometry, rendering, and scenes."""
 
+import os
 import random
 import struct
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from magicavoxel_mcp.vox_utils import (
     MAX_VOXELS,
@@ -17,6 +19,9 @@ from magicavoxel_mcp.vox_utils import (
     _pack_rotation,
     _read_dict,
     _unpack_rotation,
+    atomic_write_bytes,
+    parse_vox_scene,
+    read_bytes_with_retry,
     read_vox_file,
     read_vox_scene,
     render_model_to_image,
@@ -192,6 +197,63 @@ class FormatTests(TempDirTest):
             write_vox_file(path, model)
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(list(self.dir.iterdir()), [path])
+
+    def test_parse_vox_scene_matches_read_vox_scene(self):
+        path = self.dir / "roundtrip.vox"
+        scene = VoxScene([VoxelModel(4, 4, 4)])
+        scene.models[0].set_voxel(1, 2, 3, 4)
+        scene.add_model(width=2, depth=2, height=2, name="part", pos_x=5)
+        scene.models[1].set_voxel(0, 0, 0, 2)
+        write_vox_scene(path, scene)
+
+        parsed = parse_vox_scene(path.read_bytes())
+        loaded = read_vox_scene(path)
+        self.assertEqual(len(parsed.models), len(loaded.models))
+        self.assertEqual(parsed.models[0].voxels, loaded.models[0].voxels)
+        self.assertEqual(parsed.models[1].voxels, loaded.models[1].voxels)
+        self.assertEqual(parsed.describe_scene(), loaded.describe_scene())
+
+    def test_atomic_write_bytes_retries_permission_error_and_leaves_no_temp_file(self):
+        path = self.dir / "retry.vox"
+        real_replace = os.replace
+        attempts = 0
+
+        def flaky_replace(src, dst):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("sharing violation")
+            return real_replace(src, dst)
+
+        with mock.patch("magicavoxel_mcp.vox_utils.os.replace", side_effect=flaky_replace), mock.patch(
+            "magicavoxel_mcp.vox_utils.time.sleep"
+        ):
+            atomic_write_bytes(path, b"payload")
+
+        self.assertEqual(attempts, 3)
+        self.assertEqual(path.read_bytes(), b"payload")
+        self.assertEqual(list(self.dir.iterdir()), [path])
+
+    def test_read_bytes_with_retry_retries_permission_error(self):
+        path = self.dir / "read_retry.vox"
+        path.write_bytes(b"hello")
+        real_read_bytes = Path.read_bytes
+        attempts = 0
+
+        def flaky_read(self_path):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError("locked")
+            return real_read_bytes(self_path)
+
+        with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=flaky_read), mock.patch(
+            "magicavoxel_mcp.vox_utils.time.sleep"
+        ):
+            data = read_bytes_with_retry(path)
+
+        self.assertEqual(attempts, 3)
+        self.assertEqual(data, b"hello")
 
     def test_set_voxel_validates_color_and_counts_clipping(self):
         model = VoxelModel()
