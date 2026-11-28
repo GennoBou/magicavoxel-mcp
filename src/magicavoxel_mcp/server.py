@@ -14,22 +14,26 @@ import mcp.types as types
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
 
-from magicavoxel_mcp.vox_utils import VoxelModel, read_vox_file, render_model_all_angles, write_vox_file
+from magicavoxel_mcp.vox_utils import (
+    VoxScene,
+    VoxelModel,
+    read_vox_scene,
+    render_model_all_angles,
+    render_scene_all_angles,
+    write_vox_scene,
+)
 
 INSTRUCTIONS = """\
-Edits MagicaVoxel .vox models in the server's vox folder. Every edit is saved to the file immediately.
+Edits MagicaVoxel .vox models and multi-model scenes in the server's vox folder. Every edit is saved to the file immediately.
 - Axes match MagicaVoxel: X is width, Y is depth, Z is up. Build upward along +Z.
-- Coordinates run 0-255 on each axis; voxels placed outside that are dropped and reported.
-- Colour index 0 means empty; 1-255 are palette colours.
+- Coordinates inside each model run 0-255 on each axis; voxels placed outside that are dropped and reported.
+- Colour index 0 means empty; 1-255 are palette colours shared across all models in the file.
 - Filenames are bare names inside the vox folder, without paths.
-- Only the first model of a multi-model file is editable; the rest of the file is preserved.
-  In animation files that model is frame 0 only.
-- Tools that create files (create_voxel_model, copy_model, take_snapshot) refuse to replace an
-  existing file unless overwrite is true.
-- Default palette for new models: 1 white, 2 red, 3 green, 4 blue, 5 yellow, 6 magenta, 7 cyan,
-  8-255 a grey ramp (index i is grey level i). Use set_palette_color for your own colours.
-- To check a result visually, call take_snapshot and look at the PNG renders it lists. They are
-  orthographic views shaded by depth (farther surfaces are darker), so holes show as dark areas."""
+- Files can hold multiple voxel models arranged in a MagicaVoxel scene graph; pass model_index (default 0) to target a specific model.
+- Use add_scene_model, duplicate_scene_model, remove_scene_model, set_model_transform, set_layer, and list_scene_models to compose parts, positions, 90-degree rotations, names, and layers.
+- Tools that create files (create_voxel_model, copy_model, take_snapshot) refuse to replace an existing file unless overwrite is true.
+- Default palette for new models: 1 white, 2 red, 3 green, 4 blue, 5 yellow, 6 magenta, 7 cyan, 8-255 a grey ramp (index i is grey level i). Use set_palette_color for your own colours.
+- To check a result visually, call take_snapshot and look at the PNG renders it lists. By default it renders the composed scene (respecting transforms and visibility); pass model_index to render a single model."""
 
 _vox_dir: Path | None = None
 _export_dir: Path | None = None
@@ -78,9 +82,9 @@ def fmt_size(size: tuple[int, int, int]) -> str:
     return "x".join(str(n) for n in size)
 
 
-def save(filepath: Path, model: VoxelModel, message: str) -> list[types.TextContent]:
-    """Persist the model and format voxel count, size changes, clipping, and scene notes."""
-    note = write_vox_file(filepath, model)
+def save(filepath: Path, scene: VoxScene, model: VoxelModel, message: str) -> list[types.TextContent]:
+    """Persist the scene and format voxel count, size changes, clipping, and scene notes."""
+    note = write_vox_scene(filepath, scene)
     count = model.get_voxel_count()
     if model.loaded_size is None:
         message += f"\nVoxels: {count}"
@@ -102,26 +106,94 @@ def refuse_overwrite(path: Path, arguments: dict[str, Any]) -> None:
         raise FileExistsError(f"'{path.name}' already exists; pass overwrite=true to replace it")
 
 
-def describe_model(filename: str, filepath: Path) -> str:
-    """Return a summary of model dimensions, occupied extent, voxel count, and extra chunks."""
-    model = read_vox_file(filepath)
-    text = (
-        f"Model '{filename}':\n  Size (X x Y x Z, as MagicaVoxel shows it): {fmt_size(model.file_size())}"
-        f"\n  Voxel count: {model.get_voxel_count()}, colours used: {len(set(model.voxels.values()))}"
+def _format_scene_model_line(entry: dict[str, Any]) -> str:
+    """Format one scene model summary line for describe_model and list_scene_models."""
+    label = f" '{entry['name']}'" if entry["name"] else ""
+    line = (
+        f"  [{entry['model_index']}]{label}: size {fmt_size(entry['size'])}, "
+        f"{entry['voxel_count']} voxels, {entry['colors_used']} colour(s)"
     )
-    if model.voxels:
-        lo, hi = model.get_extent()
+    if entry["t"] is not None:
+        rot = entry["rotation"] if entry["rotation"] is not None else "custom"
+        line += f", origin={entry['origin']}, _t={entry['t']}, rot={rot}, layer={entry['layer_id']}"
+        if entry["hidden"]:
+            line += " (hidden)"
+    return line
+
+
+def describe_model(filename: str, filepath: Path, model_index: int | None = None) -> str:
+    """Return a summary of a file or a specific model inside it, including scene transforms."""
+    scene = read_vox_scene(filepath)
+    info = scene.describe_scene()
+
+    if model_index is not None:
+        model = scene.get_model(model_index)
+        entry = info["models"][model_index]
+        label = f" '{entry['name']}'" if entry["name"] else ""
+        text = (
+            f"Model '{filename}' [{model_index}]{label}:\n"
+            f"  Size (X x Y x Z, as MagicaVoxel shows it): {fmt_size(model.file_size())}"
+            f"\n  Voxel count: {model.get_voxel_count()}, colours used: {entry['colors_used']}"
+        )
+        if model.voxels:
+            lo, hi = model.get_extent()
+            text += f"\n  Voxels occupy {lo} to {hi}"
+        if entry["t"] is not None:
+            rot = entry["rotation"] if entry["rotation"] is not None else "custom"
+            text += (
+                f"\n  Scene placement: origin={entry['origin']}, _t={entry['t']}, "
+                f"rotation={rot}, layer={entry['layer_id']}, hidden={entry['hidden']}"
+            )
+            if entry["world_bounds"] is not None:
+                text += f"\n  World bounds: {entry['world_bounds'][0]} to {entry['world_bounds'][1]}"
+        return text
+
+    first = scene.models[0]
+    text = (
+        f"Model '{filename}':\n  Size (X x Y x Z, as MagicaVoxel shows it): {fmt_size(first.file_size())}"
+        f"\n  Voxel count: {first.get_voxel_count()}, colours used: {len(set(first.voxels.values()))}"
+    )
+    if first.voxels:
+        lo, hi = first.get_extent()
         text += f"\n  Voxels occupy {lo} to {hi}"
-    if model.model_count > 1:
-        text += f"\n  File holds {model.model_count} models; the tools edit only the first and keep the rest"
+    if len(scene.models) > 1 or info["has_scene_graph"]:
+        text += f"\n  Models in file ({len(scene.models)}):"
+        for entry in info["models"]:
+            text += "\n" + _format_scene_model_line(entry)
+    if info["layers"]:
+        text += "\n  Layers:"
+        for layr in info["layers"]:
+            lname = f" '{layr['name']}'" if layr["name"] else ""
+            lhid = " (hidden)" if layr["hidden"] else ""
+            lcol = f" color={layr['color']}" if layr["color"] else ""
+            text += f"\n    Layer {layr['layer_id']}{lname}{lcol}{lhid}"
     chunks: dict[str, int] = {}
-    for item in model.layout:
+    for item in scene.layout:
         if isinstance(item, bytes) and item[:4] not in (b"SIZE", b"XYZI"):
             chunk_id = item[:4].decode("latin-1")
             chunks[chunk_id] = chunks.get(chunk_id, 0) + 1
     if chunks:
         text += "\n  Other chunks, kept as they are: " + ", ".join(f"{k} x{n}" for k, n in chunks.items())
     return text
+
+
+def describe_scene_models(filename: str, filepath: Path) -> str:
+    """Return a detailed listing of every model and layer in a .vox file."""
+    scene = read_vox_scene(filepath)
+    info = scene.describe_scene()
+    lines = [f"Scene '{filename}' ({len(scene.models)} model(s)):"]
+    for entry in info["models"]:
+        lines.append(_format_scene_model_line(entry))
+        if entry["world_bounds"] is not None:
+            lines.append(f"      world bounds: {entry['world_bounds'][0]} to {entry['world_bounds'][1]}")
+    if info["layers"]:
+        lines.append("Layers:")
+        for layr in info["layers"]:
+            lname = f" '{layr['name']}'" if layr["name"] else ""
+            lhid = " (hidden)" if layr["hidden"] else ""
+            lcol = f" color={layr['color']}" if layr["color"] else ""
+            lines.append(f"  [{layr['layer_id']}]{lname}{lcol}{lhid}")
+    return "\n".join(lines)
 
 
 PARAM_LIMITS = {
@@ -160,6 +232,8 @@ PARAM_LIMITS = {
         )
     },
     **{key: (-255, 255) for key in ("offset_x", "offset_y", "offset_z")},
+    **{key: (-2000, 2000) for key in ("pos_x", "pos_y", "pos_z")},
+    **{key: (0, 255) for key in ("model_index", "source_model_index", "target_model_index", "layer_id")},
     **{
         key: (1, 256)
         for key in (
@@ -209,11 +283,12 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="read_voxel_model",
-        description="Inspect a .vox file: model size, occupied extent, voxel and colour counts, and what else the file holds (other models, layers, materials, scene)",
+        description="Inspect a .vox file or a specific model in it: model size, occupied extent, voxel and colour counts, scene placement, layers, and other chunks",
         input_schema={
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file (without .vox extension)"},
+                "model_index": {"type": "integer", "description": "Optional 0-based model index to inspect; omits for whole-file summary"},
             },
             "required": ["filename"],
         },
@@ -225,6 +300,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x": {"type": "integer", "description": "X coordinate"},
                 "y": {"type": "integer", "description": "Y coordinate"},
                 "z": {"type": "integer", "description": "Z coordinate"},
@@ -240,6 +316,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x": {"type": "integer", "description": "X coordinate"},
                 "y": {"type": "integer", "description": "Y coordinate"},
                 "z": {"type": "integer", "description": "Z coordinate"},
@@ -254,6 +331,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate"},
                 "y1": {"type": "integer", "description": "Start Y coordinate"},
                 "z1": {"type": "integer", "description": "Start Z coordinate"},
@@ -272,6 +350,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate"},
                 "y1": {"type": "integer", "description": "Start Y coordinate"},
                 "z1": {"type": "integer", "description": "Start Z coordinate"},
@@ -289,6 +368,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "center_x": {"type": "integer", "description": "X coordinate of sphere center"},
                 "center_y": {"type": "integer", "description": "Y coordinate of sphere center"},
                 "center_z": {"type": "integer", "description": "Z coordinate of sphere center"},
@@ -306,6 +386,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "center_x": {"type": "integer", "description": "X coordinate of cylinder base center"},
                 "center_y": {"type": "integer", "description": "Y coordinate of cylinder base center"},
                 "center_z": {"type": "integer", "description": "Z coordinate of cylinder base center (bottom for the default Z axis)"},
@@ -325,6 +406,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "base_x": {"type": "integer", "description": "X coordinate of pyramid base corner"},
                 "base_y": {"type": "integer", "description": "Y coordinate of pyramid base corner"},
                 "base_z": {"type": "integer", "description": "Z coordinate of pyramid base (bottom)"},
@@ -344,6 +426,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "center_x": {"type": "integer", "description": "X coordinate of center"},
                 "center_y": {"type": "integer", "description": "Y coordinate of center"},
                 "center_z": {"type": "integer", "description": "Z coordinate of center"},
@@ -363,6 +446,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "base_x": {"type": "integer", "description": "X coordinate of base center"},
                 "base_y": {"type": "integer", "description": "Y coordinate of base center"},
                 "base_z": {"type": "integer", "description": "Z coordinate of base (bottom for the default Z axis)"},
@@ -377,7 +461,7 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="set_palette_color",
-        description="Set a specific color in the model's palette",
+        description="Set a specific color in the file's shared palette",
         input_schema={
             "type": "object",
             "properties": {
@@ -398,6 +482,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "old_color": {"type": "integer", "description": "Color index to replace (0-255)"},
                 "new_color": {"type": "integer", "description": "New color index (0-255; 0 removes the voxels)"},
             },
@@ -411,6 +496,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x": {"type": "integer", "description": "X coordinate"},
                 "y": {"type": "integer", "description": "Y coordinate"},
                 "z": {"type": "integer", "description": "Z coordinate"},
@@ -420,22 +506,24 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="get_palette",
-        description="List the RGBA colour of every palette index the model uses, plus indices 1-8 for reference",
+        description="List the RGBA colour of every palette index used in the file (or in a specific model), plus indices 1-8 for reference",
         input_schema={
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "Optional 0-based model index; omits to check colours used across all models"},
             },
             "required": ["filename"],
         },
     ),
     types.Tool(
         name="get_model_info",
-        description="Get a model's size (as MagicaVoxel shows it, X x Y x Z), the extent its voxels occupy, and its voxel count",
+        description="Get a model's size (as MagicaVoxel shows it, X x Y x Z), the extent its voxels occupy, voxel count, and scene placement",
         input_schema={
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "Optional 0-based model index to inspect; omits for whole-file summary"},
             },
             "required": ["filename"],
         },
@@ -466,11 +554,12 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="take_snapshot",
-        description="Snapshot a model into the export folder: a backup .vox copy plus depth-shaded PNG views from 6 sides (front from -Y, back, left from -X, right, top from +Z, bottom). The vox folder is not touched.",
+        description="Snapshot a model or composed scene into the export folder: a backup .vox copy plus depth-shaded PNG views from 6 sides (front from -Y, back, left from -X, right, top from +Z, bottom). Renders the full composed scene by default, or a single model when model_index is provided.",
         input_schema={
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file to snapshot"},
+                "model_index": {"type": "integer", "description": "Optional 0-based model index to render alone; omits to render the full composed scene"},
                 "snapshot_name": {"type": "string", "description": "Optional name for the snapshot (without .vox). If not provided, uses timestamp"},
                 "overwrite": {"type": "boolean", "description": "Replace the target if it already exists (default: refuse)", "default": False},
             },
@@ -484,6 +573,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate of region"},
                 "y1": {"type": "integer", "description": "Start Y coordinate of region"},
                 "z1": {"type": "integer", "description": "Start Z coordinate of region"},
@@ -506,6 +596,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate of region"},
                 "y1": {"type": "integer", "description": "Start Y coordinate of region"},
                 "z1": {"type": "integer", "description": "Start Z coordinate of region"},
@@ -525,6 +616,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate of source region"},
                 "y1": {"type": "integer", "description": "Start Y coordinate of source region"},
                 "z1": {"type": "integer", "description": "Start Z coordinate of source region"},
@@ -545,6 +637,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate of region"},
                 "y1": {"type": "integer", "description": "Start Y coordinate of region"},
                 "z1": {"type": "integer", "description": "Start Z coordinate of region"},
@@ -565,6 +658,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
             },
             "required": ["filename"],
         },
@@ -576,6 +670,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
             },
             "required": ["filename"],
         },
@@ -587,6 +682,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate"},
                 "y1": {"type": "integer", "description": "Start Y coordinate"},
                 "z1": {"type": "integer", "description": "Start Z coordinate"},
@@ -599,12 +695,14 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="union_models",
-        description="Combine two models together (boolean union operation)",
+        description="Combine two models together (boolean union operation), including models within the same file",
         input_schema={
             "type": "object",
             "properties": {
-                "target_filename": {"type": "string", "description": "Target model to modify"},
-                "source_filename": {"type": "string", "description": "Source model to add"},
+                "target_filename": {"type": "string", "description": "Target model file to modify"},
+                "source_filename": {"type": "string", "description": "Source model file to add"},
+                "target_model_index": {"type": "integer", "description": "0-based target model index inside target_filename", "default": 0},
+                "source_model_index": {"type": "integer", "description": "0-based source model index inside source_filename", "default": 0},
                 "offset_x": {"type": "integer", "description": "X offset for source model", "default": 0},
                 "offset_y": {"type": "integer", "description": "Y offset for source model", "default": 0},
                 "offset_z": {"type": "integer", "description": "Z offset for source model", "default": 0},
@@ -619,6 +717,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "x1": {"type": "integer", "description": "Start X coordinate"},
                 "y1": {"type": "integer", "description": "Start Y coordinate"},
                 "z1": {"type": "integer", "description": "Start Z coordinate"},
@@ -636,6 +735,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "factor": {"type": "number", "description": "Uniform scale factor", "default": 2.0},
                 "factor_x": {"type": "number", "description": "X-axis scale factor (overrides factor if set)"},
                 "factor_y": {"type": "number", "description": "Y-axis scale factor (overrides factor if set)"},
@@ -651,6 +751,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "iterations": {"type": "integer", "description": "Number of dilation iterations", "default": 1},
             },
             "required": ["filename"],
@@ -663,6 +764,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "iterations": {"type": "integer", "description": "Number of erosion iterations", "default": 1},
             },
             "required": ["filename"],
@@ -675,6 +777,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "color_index": {"type": "integer", "description": "Color index to fill with (1-255)", "minimum": 1, "default": 1},
             },
             "required": ["filename"],
@@ -687,6 +790,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
             },
             "required": ["filename"],
         },
@@ -698,6 +802,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
             },
             "required": ["filename"],
         },
@@ -709,6 +814,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
             },
             "required": ["filename"],
         },
@@ -720,6 +826,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "count_x": {"type": "integer", "description": "Repeat count on X axis", "default": 2},
                 "count_y": {"type": "integer", "description": "Repeat count on Y axis", "default": 1},
                 "count_z": {"type": "integer", "description": "Repeat count on Z axis", "default": 1},
@@ -735,6 +842,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "seed": {"type": "integer", "description": "Random seed for noise", "default": 0},
                 "min_val": {"type": "number", "description": "Lowest random value (raise it to change more voxels)", "default": 0.0, "minimum": 0, "maximum": 1},
                 "max_val": {"type": "number", "description": "Highest random value (at most 1.0, a shift of 5 indices)", "default": 1.0, "minimum": 0, "maximum": 1},
@@ -749,6 +857,7 @@ TOOLS: list[types.Tool] = with_limits([
             "type": "object",
             "properties": {
                 "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
                 "min_index": {"type": "integer", "description": "Minimum color index", "default": 1},
                 "max_index": {"type": "integer", "description": "Maximum color index", "default": 255},
             },
@@ -757,7 +866,7 @@ TOOLS: list[types.Tool] = with_limits([
     ),
     types.Tool(
         name="optimize_palette",
-        description="Renumber the colours the model uses to indices 1..N, moving unused palette entries after them; voxels, palette and materials move together so nothing changes appearance. Refused for files holding several models, which share one palette.",
+        description="Renumber the colours used across all models in the file to indices 1..N, moving unused palette entries after them; voxels, palette and materials move together so nothing changes appearance.",
         input_schema={
             "type": "object",
             "properties": {
@@ -774,16 +883,128 @@ TOOLS: list[types.Tool] = with_limits([
             "properties": {},
         },
     ),
+    types.Tool(
+        name="list_scene_models",
+        description="List all models and layers inside a .vox file with their index, name, size, voxel count, world origin, rotation, and visibility",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+            },
+            "required": ["filename"],
+        },
+    ),
+    types.Tool(
+        name="add_scene_model",
+        description="Add a new empty model chunk to a .vox file and place it in the scene graph at the given world origin",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "name": {"type": "string", "description": "Optional object name in the MagicaVoxel scene", "default": ""},
+                "width": {"type": "integer", "description": "Width (X dimension)", "default": 10},
+                "height": {"type": "integer", "description": "Height (Z dimension, up)", "default": 10},
+                "depth": {"type": "integer", "description": "Depth (Y dimension)", "default": 10},
+                "pos_x": {"type": "integer", "description": "World X position of the model's local (0, 0, 0) origin", "default": 0},
+                "pos_y": {"type": "integer", "description": "World Y position of the model's local (0, 0, 0) origin", "default": 0},
+                "pos_z": {"type": "integer", "description": "World Z position of the model's local (0, 0, 0) origin", "default": 0},
+                "layer_id": {"type": "integer", "description": "Scene layer id (0-255)", "default": 0},
+            },
+            "required": ["filename"],
+        },
+    ),
+    types.Tool(
+        name="duplicate_scene_model",
+        description="Duplicate an existing model inside a .vox file as a new scene part, optionally overriding name, position, or layer",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "source_model_index": {"type": "integer", "description": "0-based model index to duplicate", "default": 0},
+                "name": {"type": "string", "description": "Optional object name for the copy"},
+                "pos_x": {"type": "integer", "description": "Optional world X origin for the copy"},
+                "pos_y": {"type": "integer", "description": "Optional world Y origin for the copy"},
+                "pos_z": {"type": "integer", "description": "Optional world Z origin for the copy"},
+                "layer_id": {"type": "integer", "description": "Optional scene layer id (0-255) for the copy"},
+            },
+            "required": ["filename"],
+        },
+    ),
+    types.Tool(
+        name="remove_scene_model",
+        description="Remove a model chunk and its scene graph node from a .vox file, shifting later model indices down (refused if only one model remains)",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index to remove"},
+            },
+            "required": ["filename", "model_index"],
+        },
+    ),
+    types.Tool(
+        name="set_model_transform",
+        description="Set a scene model's name, world position (by origin or raw center _t), 90-degree step rotation (X -> Y -> Z), layer, or visibility",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "model_index": {"type": "integer", "description": "0-based model index inside the file", "default": 0},
+                "name": {"type": "string", "description": "Object name (empty string clears _name)"},
+                "pos_x": {"type": "integer", "description": "World X position"},
+                "pos_y": {"type": "integer", "description": "World Y position"},
+                "pos_z": {"type": "integer", "description": "World Z position"},
+                "pivot": {"type": "string", "enum": ["origin", "center"], "description": "Position reference: 'origin' places local (0,0,0) at pos; 'center' sets raw MagicaVoxel _t", "default": "origin"},
+                "rot_x": {"type": "integer", "enum": [0, 90, 180, 270], "description": "Right-handed rotation around X in degrees"},
+                "rot_y": {"type": "integer", "enum": [0, 90, 180, 270], "description": "Right-handed rotation around Y in degrees"},
+                "rot_z": {"type": "integer", "enum": [0, 90, 180, 270], "description": "Right-handed rotation around Z in degrees"},
+                "layer_id": {"type": "integer", "description": "Scene layer id (0-255)"},
+                "hidden": {"type": "boolean", "description": "Hide or show this model in the scene"},
+            },
+            "required": ["filename"],
+        },
+    ),
+    types.Tool(
+        name="set_layer",
+        description="Create or update a scene layer's name, colour, or visibility",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Name of the .vox file"},
+                "layer_id": {"type": "integer", "description": "Layer id (0-255)"},
+                "name": {"type": "string", "description": "Layer name (empty string clears _name)"},
+                "r": {"type": "integer", "description": "Layer colour red component (0-255; provide with g and b)"},
+                "g": {"type": "integer", "description": "Layer colour green component (0-255; provide with r and b)"},
+                "b": {"type": "integer", "description": "Layer colour blue component (0-255; provide with r and g)"},
+                "hidden": {"type": "boolean", "description": "Hide or show all models on this layer"},
+            },
+            "required": ["filename", "layer_id"],
+        },
+    ),
 ])
 
 TOOL_SCHEMAS: dict[str, dict[str, Any]] = {tool.name: tool.input_schema for tool in TOOLS}
 
 
-def _load_or_init_model(filepath: Path) -> VoxelModel:
-    """Read an existing .vox file or create an empty 1x1x1 Z-up VoxelModel."""
+def _load_scene_and_model(filename: str, model_index: int = 0) -> tuple[Path, VoxScene, VoxelModel]:
+    """Load an existing .vox file as a VoxScene and return (filepath, scene, target_model)."""
+    filepath = get_vox_path(filename)
+    if not filepath.exists():
+        raise FileNotFoundError(f"File '{filename}' not found")
+    scene = read_vox_scene(filepath)
+    return filepath, scene, scene.get_model(model_index)
+
+
+def _load_or_init_scene_and_model(filename: str, model_index: int = 0) -> tuple[Path, VoxScene, VoxelModel]:
+    """Load an existing .vox file or initialize a new single-model VoxScene when model_index is 0."""
+    filepath = get_vox_path(filename)
     if filepath.exists():
-        return read_vox_file(filepath)
-    return VoxelModel(1, 1, 1)
+        scene = read_vox_scene(filepath)
+        return filepath, scene, scene.get_model(model_index)
+    if model_index != 0:
+        raise FileNotFoundError(f"File '{filename}' not found")
+    scene = VoxScene([VoxelModel(1, 1, 1)])
+    return filepath, scene, scene.get_model(0)
 
 
 def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]:
@@ -796,70 +1017,60 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
 
         filepath = get_vox_path(filename)
         refuse_overwrite(filepath, arguments)
-        model = VoxelModel(width, depth, height)
-        return save(filepath, model, f"Created model '{filename}' with size {width}x{depth}x{height} (X x Y x Z)")
+        scene = VoxScene([VoxelModel(width, depth, height)])
+        return save(filepath, scene, scene.models[0], f"Created model '{filename}' with size {width}x{depth}x{height} (X x Y x Z)")
 
     elif name in ("read_voxel_model", "get_model_info"):
         filename = arguments["filename"]
+        model_index = arguments.get("model_index")
         filepath = get_vox_path(filename)
         if not filepath.exists():
             raise FileNotFoundError(f"File '{filename}' not found")
-        return [types.TextContent(type="text", text=describe_model(filename, filepath))]
+        return [types.TextContent(type="text", text=describe_model(filename, filepath, model_index))]
 
     elif name == "place_voxel":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x, y, z = arguments["x"], arguments["y"], arguments["z"]
         color_index = arguments.get("color_index", 1)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.set_voxel(x, y, z, color_index)
-        return save(filepath, model, f"Placed voxel at ({x}, {y}, {z}) with color {color_index}")
+        return save(filepath, scene, model, f"Placed voxel at ({x}, {y}, {z}) with color {color_index} in model {model_index}")
 
     elif name == "remove_voxel":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x, y, z = arguments["x"], arguments["y"], arguments["z"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.remove_voxel(x, y, z)
-        return save(filepath, model, f"Removed voxel at ({x}, {y}, {z})")
+        return save(filepath, scene, model, f"Removed voxel at ({x}, {y}, {z}) in model {model_index}")
 
     elif name == "fill_box":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
         color_index = arguments.get("color_index", 1)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.fill_box(x1, y1, z1, x2, y2, z2, color_index)
-        return save(filepath, model, f"Filled box from ({x1}, {y1}, {z1}) to ({x2}, {y2}, {z2})")
+        return save(filepath, scene, model, f"Filled box from ({x1}, {y1}, {z1}) to ({x2}, {y2}, {z2}) in model {model_index}")
 
     elif name == "clear_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.clear_region(x1, y1, z1, x2, y2, z2)
-        return save(filepath, model, f"Cleared region from ({x1}, {y1}, {z1}) to ({x2}, {y2}, {z2})")
+        return save(filepath, scene, model, f"Cleared region from ({x1}, {y1}, {z1}) to ({x2}, {y2}, {z2}) in model {model_index}")
 
     elif name == "create_sphere":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         center_x = arguments["center_x"]
         center_y = arguments["center_y"]
         center_z = arguments["center_z"]
@@ -867,13 +1078,13 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         color_index = arguments.get("color_index", 1)
         hollow = arguments.get("hollow", False)
 
-        filepath = get_vox_path(filename)
-        model = _load_or_init_model(filepath)
+        filepath, scene, model = _load_or_init_scene_and_model(filename, model_index)
         model.create_sphere(center_x, center_y, center_z, radius, color_index, hollow)
-        return save(filepath, model, f"Created sphere at ({center_x}, {center_y}, {center_z}) with radius {radius}")
+        return save(filepath, scene, model, f"Created sphere at ({center_x}, {center_y}, {center_z}) with radius {radius} in model {model_index}")
 
     elif name == "create_cylinder":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         center_x = arguments["center_x"]
         center_y = arguments["center_y"]
         center_z = arguments["center_z"]
@@ -883,13 +1094,13 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         color_index = arguments.get("color_index", 1)
         hollow = arguments.get("hollow", False)
 
-        filepath = get_vox_path(filename)
-        model = _load_or_init_model(filepath)
+        filepath, scene, model = _load_or_init_scene_and_model(filename, model_index)
         model.create_cylinder(center_x, center_y, center_z, radius, height, axis, color_index, hollow)
-        return save(filepath, model, f"Created cylinder at ({center_x}, {center_y}, {center_z}) with radius {radius} and height {height}")
+        return save(filepath, scene, model, f"Created cylinder at ({center_x}, {center_y}, {center_z}) with radius {radius} and height {height} in model {model_index}")
 
     elif name == "create_pyramid":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         base_x = arguments["base_x"]
         base_y = arguments["base_y"]
         base_z = arguments["base_z"]
@@ -899,13 +1110,13 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         color_index = arguments.get("color_index", 1)
         hollow = arguments.get("hollow", False)
 
-        filepath = get_vox_path(filename)
-        model = _load_or_init_model(filepath)
+        filepath, scene, model = _load_or_init_scene_and_model(filename, model_index)
         model.create_pyramid(base_x, base_y, base_z, base_width, base_depth, height, color_index, hollow)
-        return save(filepath, model, f"Created pyramid at ({base_x}, {base_y}, {base_z})")
+        return save(filepath, scene, model, f"Created pyramid at ({base_x}, {base_y}, {base_z}) in model {model_index}")
 
     elif name == "create_torus":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         center_x = arguments["center_x"]
         center_y = arguments["center_y"]
         center_z = arguments["center_z"]
@@ -915,13 +1126,13 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         color_index = arguments.get("color_index", 1)
         hollow = arguments.get("hollow", False)
 
-        filepath = get_vox_path(filename)
-        model = _load_or_init_model(filepath)
+        filepath, scene, model = _load_or_init_scene_and_model(filename, model_index)
         model.create_torus(center_x, center_y, center_z, major_radius, minor_radius, axis, color_index, hollow)
-        return save(filepath, model, f"Created torus at ({center_x}, {center_y}, {center_z})")
+        return save(filepath, scene, model, f"Created torus at ({center_x}, {center_y}, {center_z}) in model {model_index}")
 
     elif name == "create_cone":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         base_x = arguments["base_x"]
         base_y = arguments["base_y"]
         base_z = arguments["base_z"]
@@ -931,10 +1142,9 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         color_index = arguments.get("color_index", 1)
         hollow = arguments.get("hollow", False)
 
-        filepath = get_vox_path(filename)
-        model = _load_or_init_model(filepath)
+        filepath, scene, model = _load_or_init_scene_and_model(filename, model_index)
         model.create_cone(base_x, base_y, base_z, base_radius, height, axis, color_index, hollow)
-        return save(filepath, model, f"Created cone at ({base_x}, {base_y}, {base_z})")
+        return save(filepath, scene, model, f"Created cone at ({base_x}, {base_y}, {base_z}) in model {model_index}")
 
     elif name == "set_palette_color":
         filename = arguments["filename"]
@@ -942,50 +1152,50 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         r, g, b = arguments["r"], arguments["g"], arguments["b"]
         a = arguments.get("a", 255)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, 0)
         model.set_palette_color(color_index, r, g, b, a)
-        return save(filepath, model, f"Set palette color {color_index} to RGBA({r}, {g}, {b}, {a})")
+        return save(filepath, scene, model, f"Set palette color {color_index} to RGBA({r}, {g}, {b}, {a})")
 
     elif name == "replace_color":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         old_color = arguments["old_color"]
         new_color = arguments["new_color"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         replaced = model.replace_color(old_color, new_color)
-        return save(filepath, model, f"Replaced color {old_color} with {new_color} on {replaced} voxel(s)")
+        return save(filepath, scene, model, f"Replaced color {old_color} with {new_color} on {replaced} voxel(s) in model {model_index}")
 
     elif name == "get_voxel":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x, y, z = arguments["x"], arguments["y"], arguments["z"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        _, _, model = _load_scene_and_model(filename, model_index)
         color = model.get_voxel(x, y, z)
-        return [types.TextContent(type="text", text=f"Voxel at ({x}, {y}, {z}) has color index {color}")]
+        return [types.TextContent(type="text", text=f"Voxel at ({x}, {y}, {z}) in model {model_index} has color index {color}")]
 
     elif name == "get_palette":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index")
         filepath = get_vox_path(filename)
         if not filepath.exists():
             raise FileNotFoundError(f"File '{filename}' not found")
 
-        model = read_vox_file(filepath)
-        used = sorted(set(model.voxels.values()))
+        scene = read_vox_scene(filepath)
+        if model_index is not None:
+            model = scene.get_model(model_index)
+            used = sorted(set(model.voxels.values()))
+            header = f"Palette for '{filename}' (model {model_index}):"
+        else:
+            used_set = set()
+            for m in scene.models:
+                used_set.update(m.voxels.values())
+            used = sorted(used_set)
+            header = f"Palette for '{filename}':"
         shown = used + [i for i in range(1, 9) if i not in used]
-        palette_info = [f"  {i}: RGBA{model.palette[i]}" + (" (used)" if i in used else "") for i in shown]
-        return [types.TextContent(type="text", text=f"Palette for '{filename}':\n" + "\n".join(palette_info))]
+        palette_info = [f"  {i}: RGBA{scene.palette[i]}" + (" (used)" if i in used else "") for i in shown]
+        return [types.TextContent(type="text", text=header + "\n" + "\n".join(palette_info))]
 
     elif name == "delete_model":
         filename = arguments["filename"]
@@ -1011,6 +1221,7 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
 
     elif name == "take_snapshot":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index")
         snapshot_name = arguments.get("snapshot_name")
 
         source_path = get_vox_path(filename)
@@ -1027,11 +1238,16 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         target_path = export_dir / f"{snapshot_name}.vox"
         refuse_overwrite(target_path, arguments)
 
-        model = read_vox_file(source_path)
-        shutil.copyfile(source_path, target_path)
-
-        image_base_path = export_dir / snapshot_name
-        image_results = render_model_all_angles(model, image_base_path)
+        scene = read_vox_scene(source_path)
+        if model_index is not None:
+            single_model = scene.get_model(model_index)
+            shutil.copyfile(source_path, target_path)
+            image_base_path = export_dir / snapshot_name
+            image_results = render_model_all_angles(single_model, image_base_path)
+        else:
+            shutil.copyfile(source_path, target_path)
+            image_base_path = export_dir / snapshot_name
+            image_results = render_scene_all_angles(scene, image_base_path)
 
         result_text = f"Snapshot saved as {target_path}"
         if image_results:
@@ -1045,6 +1261,7 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
 
     elif name == "rotate_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
         center_x = arguments["center_x"]
@@ -1053,100 +1270,80 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         axis = arguments["axis"]
         degrees = arguments["degrees"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.rotate_region(x1, y1, z1, x2, y2, z2, center_x, center_y, center_z, axis, degrees)
-        return save(filepath, model, f"Rotated region {degrees} degrees around {axis}-axis")
+        return save(filepath, scene, model, f"Rotated region {degrees} degrees around {axis}-axis in model {model_index}")
 
     elif name == "mirror_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
         plane = arguments["plane"]
         position = arguments["position"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.mirror_region(x1, y1, z1, x2, y2, z2, plane, position)
-        return save(filepath, model, f"Mirrored region across {plane}={position} plane")
+        return save(filepath, scene, model, f"Mirrored region across {plane}={position} plane in model {model_index}")
 
     elif name == "copy_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
         target_x = arguments["target_x"]
         target_y = arguments["target_y"]
         target_z = arguments["target_z"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.copy_region(x1, y1, z1, x2, y2, z2, target_x, target_y, target_z)
-        return save(filepath, model, f"Copied region to ({target_x}, {target_y}, {target_z})")
+        return save(filepath, scene, model, f"Copied region to ({target_x}, {target_y}, {target_z}) in model {model_index}")
 
     elif name == "extrude_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
         direction = arguments["direction"]
         distance = arguments["distance"]
         color_index = arguments.get("color_index")
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.extrude_region(x1, y1, z1, x2, y2, z2, direction, distance, color_index)
-        return save(filepath, model, f"Extruded region {distance} units in {direction} direction")
+        return save(filepath, scene, model, f"Extruded region {distance} units in {direction} direction in model {model_index}")
 
     elif name == "find_connected_components":
         filename = arguments["filename"]
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        model_index = arguments.get("model_index", 0)
+        _, _, model = _load_scene_and_model(filename, model_index)
         components = model.find_connected_components()
-        result_text = f"Found {len(components)} connected component(s):\n"
+        result_text = f"Found {len(components)} connected component(s) in model {model_index}:\n"
         for i, comp in enumerate(components, 1):
             result_text += f"  Component {i}: {comp['voxel_count']} voxels, bounds {comp['bounds']}\n"
         return [types.TextContent(type="text", text=result_text)]
 
     elif name == "get_surface_voxels":
         filename = arguments["filename"]
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        model_index = arguments.get("model_index", 0)
+        _, _, model = _load_scene_and_model(filename, model_index)
         surface = model.get_surface_voxels()
-        return [types.TextContent(type="text", text=f"Found {len(surface)} surface voxels (exposed faces)")]
+        return [types.TextContent(type="text", text=f"Found {len(surface)} surface voxels (exposed faces) in model {model_index}")]
 
     elif name == "subtract_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.subtract_region(x1, y1, z1, x2, y2, z2)
-        return save(filepath, model, f"Subtracted region from ({x1}, {y1}, {z1}) to ({x2}, {y2}, {z2})")
+        return save(filepath, scene, model, f"Subtracted region from ({x1}, {y1}, {z1}) to ({x2}, {y2}, {z2}) in model {model_index}")
 
     elif name == "union_models":
         target_filename = arguments["target_filename"]
         source_filename = arguments["source_filename"]
+        target_model_index = arguments.get("target_model_index", 0)
+        source_model_index = arguments.get("source_model_index", 0)
         offset_x = arguments.get("offset_x", 0)
         offset_y = arguments.get("offset_y", 0)
         offset_z = arguments.get("offset_z", 0)
@@ -1158,155 +1355,131 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         if not source_path.exists():
             raise FileNotFoundError(f"Source file '{source_filename}' not found")
 
-        target_model = read_vox_file(target_path)
-        source_model = read_vox_file(source_path)
+        target_scene = read_vox_scene(target_path)
+        target_model = target_scene.get_model(target_model_index)
+        if source_path == target_path:
+            source_model = target_scene.get_model(source_model_index)
+        else:
+            source_model = read_vox_scene(source_path).get_model(source_model_index)
         target_model.union_with_model(source_model, offset_x, offset_y, offset_z)
-        return save(target_path, target_model, f"Combined '{source_filename}' into '{target_filename}' with offset ({offset_x}, {offset_y}, {offset_z})")
+        return save(
+            target_path,
+            target_scene,
+            target_model,
+            f"Combined '{source_filename}'[{source_model_index}] into '{target_filename}'[{target_model_index}] with offset ({offset_x}, {offset_y}, {offset_z})",
+        )
 
     elif name == "intersect_region":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         x1, y1, z1 = arguments["x1"], arguments["y1"], arguments["z1"]
         x2, y2, z2 = arguments["x2"], arguments["y2"], arguments["z2"]
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         before_count = model.get_voxel_count()
         model.intersect_region(x1, y1, z1, x2, y2, z2)
         after_count = model.get_voxel_count()
-        return save(filepath, model, f"Intersected region: kept {after_count} voxels (removed {before_count - after_count})")
+        return save(filepath, scene, model, f"Intersected region in model {model_index}: kept {after_count} voxels (removed {before_count - after_count})")
 
     elif name == "scale_model":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         factor = arguments.get("factor", 2.0)
         factor_x = arguments.get("factor_x", factor)
         factor_y = arguments.get("factor_y", factor)
         factor_z = arguments.get("factor_z", factor)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.scale_model(factor_x, factor_y, factor_z)
-        return save(filepath, model, f"Scaled model by ({factor_x}, {factor_y}, {factor_z})")
+        return save(filepath, scene, model, f"Scaled model {model_index} by ({factor_x}, {factor_y}, {factor_z})")
 
     elif name == "dilate":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         iterations = arguments.get("iterations", 1)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.dilate(iterations)
-        return save(filepath, model, f"Dilated model {iterations} time(s)")
+        return save(filepath, scene, model, f"Dilated model {model_index} {iterations} time(s)")
 
     elif name == "erode":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         iterations = arguments.get("iterations", 1)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.erode(iterations)
-        return save(filepath, model, f"Eroded model {iterations} time(s)")
+        return save(filepath, scene, model, f"Eroded model {model_index} {iterations} time(s)")
 
     elif name == "flood_fill":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         color_index = arguments.get("color_index", 1)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         before_count = model.get_voxel_count()
         model.flood_fill(color_index)
         filled = model.get_voxel_count() - before_count
-        return save(filepath, model, f"Flood fill: filled {filled} enclosed voxel(s) with color {color_index}")
+        return save(filepath, scene, model, f"Flood fill in model {model_index}: filled {filled} enclosed voxel(s) with color {color_index}")
 
     elif name == "shell":
         filename = arguments["filename"]
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        model_index = arguments.get("model_index", 0)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         before_count = model.get_voxel_count()
         model.shell()
         after_count = model.get_voxel_count()
-        return save(filepath, model, f"Shell operation: {after_count} surface voxels (removed {before_count - after_count} interior)")
+        return save(filepath, scene, model, f"Shell operation on model {model_index}: {after_count} surface voxels (removed {before_count - after_count} interior)")
 
     elif name == "invert":
         filename = arguments["filename"]
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        model_index = arguments.get("model_index", 0)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.invert()
-        return save(filepath, model, "Inverted model (swapped solid/empty space)")
+        return save(filepath, scene, model, f"Inverted model {model_index} (swapped solid/empty space)")
 
     elif name == "shrink":
         filename = arguments["filename"]
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        model_index = arguments.get("model_index", 0)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.shrink()
-        message = "Shrank the model to fit its voxels"
+        message = f"Shrank model {model_index} to fit its voxels"
         if any(model.shift):
             message += f"; voxels moved by {model.shift} so the model starts at the origin"
-        return save(filepath, model, message)
+        return save(filepath, scene, model, message)
 
     elif name == "repeat_pattern":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         count_x = arguments.get("count_x", 2)
         count_y = arguments.get("count_y", 1)
         count_z = arguments.get("count_z", 1)
         mirror = arguments.get("mirror", False)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.repeat_pattern(count_x, count_y, count_z, mirror)
-        return save(filepath, model, f"Repeated pattern {count_x}x{count_y}x{count_z} times")
+        return save(filepath, scene, model, f"Repeated pattern {count_x}x{count_y}x{count_z} times in model {model_index}")
 
     elif name == "apply_noise":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         seed = arguments.get("seed", 0)
         min_val = arguments.get("min_val", 0.0)
         max_val = arguments.get("max_val", 1.0)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         changed = model.apply_noise(seed, min_val, max_val)
-        return save(filepath, model, f"Applied noise with seed {seed}: {changed} voxel(s) changed colour")
+        return save(filepath, scene, model, f"Applied noise with seed {seed} to model {model_index}: {changed} voxel(s) changed colour")
 
     elif name == "randomize_colors":
         filename = arguments["filename"]
+        model_index = arguments.get("model_index", 0)
         min_index = arguments.get("min_index", 1)
         max_index = arguments.get("max_index", 255)
 
-        filepath = get_vox_path(filename)
-        if not filepath.exists():
-            raise FileNotFoundError(f"File '{filename}' not found")
-
-        model = read_vox_file(filepath)
+        filepath, scene, model = _load_scene_and_model(filename, model_index)
         model.randomize_colors(min_index, max_index)
-        return save(filepath, model, f"Randomized colors between {min_index} and {max_index}")
+        return save(filepath, scene, model, f"Randomized colors between {min_index} and {max_index} in model {model_index}")
 
     elif name == "optimize_palette":
         filename = arguments["filename"]
@@ -1314,9 +1487,13 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
         if not filepath.exists():
             raise FileNotFoundError(f"File '{filename}' not found")
 
-        model = read_vox_file(filepath)
-        used = model.optimize_palette()
-        return save(filepath, model, f"Optimized palette: the {used} colour(s) in use are now indices 1-{used}; unused entries follow")
+        scene = read_vox_scene(filepath)
+        used = scene.optimize_palette()
+        note = write_vox_scene(filepath, scene)
+        msg = f"Optimized palette across {len(scene.models)} model(s): the {used} colour(s) in use are now indices 1-{used}; unused entries follow"
+        if note:
+            msg += f"\nNote: {note}"
+        return [types.TextContent(type="text", text=msg)]
 
     elif name == "list_models":
         vox_files = sorted(get_vox_dir().glob("*.vox"))
@@ -1325,6 +1502,127 @@ def handle_tool(name: str, arguments: dict[str, Any]) -> list[types.TextContent]
 
         file_list = "\n".join([f"  - {f.name}" for f in vox_files])
         return [types.TextContent(type="text", text=f"Found {len(vox_files)} .vox files:\n{file_list}")]
+
+    elif name == "list_scene_models":
+        filename = arguments["filename"]
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        return [types.TextContent(type="text", text=describe_scene_models(filename, filepath))]
+
+    elif name == "add_scene_model":
+        filename = arguments["filename"]
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        scene = read_vox_scene(filepath)
+        model_index = scene.add_model(
+            width=arguments.get("width", 10),
+            depth=arguments.get("depth", 10),
+            height=arguments.get("height", 10),
+            name=arguments.get("name", ""),
+            pos_x=arguments.get("pos_x", 0),
+            pos_y=arguments.get("pos_y", 0),
+            pos_z=arguments.get("pos_z", 0),
+            layer_id=arguments.get("layer_id", 0),
+        )
+        note = write_vox_scene(filepath, scene)
+        m = scene.models[model_index]
+        msg = f"Added model {model_index} to '{filename}' with size {fmt_size(m.file_size())} at origin ({arguments.get('pos_x', 0)}, {arguments.get('pos_y', 0)}, {arguments.get('pos_z', 0)})"
+        if note:
+            msg += f"\nNote: {note}"
+        return [types.TextContent(type="text", text=msg)]
+
+    elif name == "duplicate_scene_model":
+        filename = arguments["filename"]
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        scene = read_vox_scene(filepath)
+        source_model_index = arguments.get("source_model_index", 0)
+        new_index = scene.duplicate_model(
+            source_model_index=source_model_index,
+            name=arguments.get("name"),
+            pos_x=arguments.get("pos_x"),
+            pos_y=arguments.get("pos_y"),
+            pos_z=arguments.get("pos_z"),
+            layer_id=arguments.get("layer_id"),
+        )
+        note = write_vox_scene(filepath, scene)
+        msg = f"Duplicated model {source_model_index} as model {new_index} in '{filename}'"
+        if note:
+            msg += f"\nNote: {note}"
+        return [types.TextContent(type="text", text=msg)]
+
+    elif name == "remove_scene_model":
+        filename = arguments["filename"]
+        model_index = arguments["model_index"]
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        scene = read_vox_scene(filepath)
+        scene.remove_model(model_index)
+        note = write_vox_scene(filepath, scene)
+        msg = f"Removed model {model_index} from '{filename}' ({len(scene.models)} model(s) remaining)"
+        if note:
+            msg += f"\nNote: {note}"
+        return [types.TextContent(type="text", text=msg)]
+
+    elif name == "set_model_transform":
+        filename = arguments["filename"]
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        scene = read_vox_scene(filepath)
+        res = scene.set_model_transform(
+            model_index=arguments.get("model_index", 0),
+            name=arguments.get("name"),
+            pos_x=arguments.get("pos_x"),
+            pos_y=arguments.get("pos_y"),
+            pos_z=arguments.get("pos_z"),
+            pivot=arguments.get("pivot", "origin"),
+            rot_x=arguments.get("rot_x"),
+            rot_y=arguments.get("rot_y"),
+            rot_z=arguments.get("rot_z"),
+            layer_id=arguments.get("layer_id"),
+            hidden=arguments.get("hidden"),
+        )
+        note = write_vox_scene(filepath, scene)
+        msg = (
+            f"Updated transform for model {res['model_index']} in '{filename}': "
+            f"origin={res['origin']}, _t={res['t']}, rot={res['rotation']}, "
+            f"layer={res['layer_id']}, hidden={res['hidden']}"
+        )
+        if res["name"]:
+            msg += f", name='{res['name']}'"
+        if note:
+            msg += f"\nNote: {note}"
+        return [types.TextContent(type="text", text=msg)]
+
+    elif name == "set_layer":
+        filename = arguments["filename"]
+        filepath = get_vox_path(filename)
+        if not filepath.exists():
+            raise FileNotFoundError(f"File '{filename}' not found")
+        r, g, b = arguments.get("r"), arguments.get("g"), arguments.get("b")
+        if any(c is not None for c in (r, g, b)):
+            if any(c is None for c in (r, g, b)):
+                raise ValueError("r, g, and b must all be provided together to set layer color")
+            color = (r, g, b)
+        else:
+            color = None
+        scene = read_vox_scene(filepath)
+        res = scene.set_layer(
+            layer_id=arguments["layer_id"],
+            name=arguments.get("name"),
+            color=color,
+            hidden=arguments.get("hidden"),
+        )
+        note = write_vox_scene(filepath, scene)
+        msg = f"Updated layer {res['layer_id']} in '{filename}': name='{res['name']}', color={res['color']}, hidden={res['hidden']}"
+        if note:
+            msg += f"\nNote: {note}"
+        return [types.TextContent(type="text", text=msg)]
 
     else:
         raise ValueError(f"Unknown tool: {name}")

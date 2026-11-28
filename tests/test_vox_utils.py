@@ -9,13 +9,20 @@ from pathlib import Path
 
 from magicavoxel_mcp.vox_utils import (
     MAX_VOXELS,
+    VoxScene,
     VoxelModel,
     _chunk,
+    _euler_90_matrix,
     _pack_dict,
+    _pack_rotation,
     _read_dict,
+    _unpack_rotation,
     read_vox_file,
+    read_vox_scene,
     render_model_to_image,
+    render_scene_all_angles,
     write_vox_file,
+    write_vox_scene,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -445,6 +452,122 @@ class SceneTests(TempDirTest):
             {i: m["_type"] for i, m in materials(model).items()},
             {1: "_metal", 2: "_emit", 3: "_diffuse"},
         )
+
+
+class MultiModelSceneTests(TempDirTest):
+    """Tests for multi-model scene composition, transforms, layers, and rendering."""
+
+    def test_all_24_rotations_round_trip(self):
+        seen = set()
+        for rx in (0, 90, 180, 270):
+            for ry in (0, 90, 180, 270):
+                for rz in (0, 90, 180, 270):
+                    mat = _euler_90_matrix(rx, ry, rz)
+                    packed = _pack_rotation(mat)
+                    self.assertEqual(_unpack_rotation(packed), mat)
+                    seen.add(packed)
+        self.assertEqual(len(seen), 24)
+
+    def test_add_duplicate_and_remove_models_keep_indices_valid(self):
+        path = self.dir / "multi.vox"
+        scene = VoxScene([VoxelModel(4, 4, 4)])
+        scene.models[0].set_voxel(0, 0, 0, 1)
+        idx1 = scene.add_model(width=6, depth=6, height=6, name="part_a", pos_x=10, pos_y=0, pos_z=0)
+        self.assertEqual(idx1, 1)
+        scene.models[1].set_voxel(1, 1, 1, 2)
+        idx2 = scene.duplicate_model(source_model_index=1, name="part_b", pos_x=20)
+        self.assertEqual(idx2, 2)
+        write_vox_scene(path, scene)
+
+        loaded = read_vox_scene(path)
+        self.assertEqual(len(loaded.models), 3)
+        self.assertEqual(loaded.describe_scene()["models"][2]["origin"], (20, 0, 0))
+
+        loaded.remove_model(1)
+        write_vox_scene(path, loaded)
+        reloaded = read_vox_scene(path)
+        self.assertEqual(len(reloaded.models), 2)
+        info = reloaded.describe_scene()
+        self.assertEqual(info["models"][1]["name"], "part_b")
+        self.assertEqual(info["models"][1]["origin"], (20, 0, 0))
+
+        reloaded.remove_model(0)
+        with self.assertRaises(ValueError):
+            reloaded.remove_model(0)
+
+    def test_second_model_growth_and_shrink_keep_placement(self):
+        path = self.dir / "s2.vox"
+        path.write_bytes(scene_file("4"))
+        scene = read_vox_scene(path)
+        m1 = scene.get_model(1)
+        m1.set_voxel(5, 0, 0, 3)
+        self.assertIsNone(write_vox_scene(path, scene))
+        info = read_vox_scene(path).describe_scene()
+        self.assertEqual(info["models"][1]["t"], (2, 0, 0))
+
+        scene2 = read_vox_scene(path)
+        m1 = scene2.get_model(1)
+        m1.remove_voxel(0, 0, 0)
+        m1.shrink()
+        write_vox_scene(path, scene2)
+        info2 = read_vox_scene(path).describe_scene()
+        self.assertEqual(info2["models"][1]["t"], (4, -1, -1))
+
+    def test_transform_pivots_rotation_and_layer_visibility(self):
+        path = self.dir / "layers.vox"
+        scene = VoxScene([VoxelModel(4, 2, 2)])
+        scene.models[0].set_voxel(0, 0, 0, 1)
+        scene.add_model(width=4, depth=2, height=2, name="arm", pos_x=10, pos_y=0, pos_z=0, layer_id=1)
+        scene.models[1].set_voxel(0, 0, 0, 2)
+        scene.set_model_transform(model_index=1, rot_z=90, pivot="origin")
+        scene.set_layer(1, name="arms", color=(255, 0, 0), hidden=False)
+        write_vox_scene(path, scene)
+
+        loaded = read_vox_scene(path)
+        world = loaded.world_voxels()
+        self.assertIn((0, 0, 0), world)
+        self.assertIn((10, 0, 0), world)
+
+        loaded.set_model_transform(model_index=1, pos_x=5, pos_y=6, pos_z=7, pivot="center")
+        self.assertEqual(loaded.describe_scene()["models"][1]["t"], (5, 6, 7))
+
+        loaded.set_layer(1, hidden=True)
+        world_hidden = loaded.world_voxels()
+        self.assertIn((0, 0, 0), world_hidden)
+        self.assertEqual(len(world_hidden), 1)
+
+        loaded.set_layer(1, hidden=False)
+        loaded.set_model_transform(model_index=1, hidden=True)
+        self.assertEqual(len(loaded.world_voxels()), 1)
+
+    def test_scene_optimize_palette_across_multiple_models(self):
+        scene = VoxScene([VoxelModel(2, 2, 2), VoxelModel(2, 2, 2)])
+        scene.models[0].set_voxel(0, 0, 0, 10)
+        scene.models[1].set_voxel(1, 1, 1, 200)
+        scene.palette[10] = (1, 2, 3, 255)
+        scene.palette[200] = (9, 8, 7, 255)
+        scene.layout = ["MODELS", "RGBA", _chunk(b"MATL", struct.pack("<i", 200) + _pack_dict({"_type": "_emit"}))]
+        used = scene.optimize_palette()
+        self.assertEqual(used, 2)
+        self.assertEqual(scene.models[0].voxels, {(0, 0, 0): 1})
+        self.assertEqual(scene.models[1].voxels, {(1, 1, 1): 2})
+        self.assertEqual(scene.palette[1], (1, 2, 3, 255))
+        self.assertEqual(scene.palette[2], (9, 8, 7, 255))
+        matl_idx = struct.unpack_from("<i", [x for x in scene.layout if isinstance(x, bytes) and x[:4] == b"MATL"][0], 12)[0]
+        self.assertEqual(matl_idx, 2)
+
+    def test_render_scene_all_angles_composes_models(self):
+        from PIL import Image
+
+        scene = VoxScene([VoxelModel(2, 2, 2)])
+        scene.models[0].set_voxel(0, 0, 0, 2)
+        scene.add_model(width=2, depth=2, height=2, name="right", pos_x=6, pos_y=0, pos_z=0)
+        scene.models[1].set_voxel(0, 0, 0, 3)
+
+        renders = render_scene_all_angles(scene, self.dir / "composed")
+        self.assertEqual(set(renders.keys()), {"front", "back", "left", "right", "top", "bottom"})
+        img = Image.open(renders["front"])
+        self.assertGreater(img.width, img.height)
 
 
 if __name__ == "__main__":

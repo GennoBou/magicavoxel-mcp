@@ -1,12 +1,13 @@
 """Utility functions for reading, writing, and manipulating MagicaVoxel .vox files."""
 
+import math
 import os
 import random
 import struct
 import tempfile
 from collections import deque
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from PIL import Image
@@ -558,7 +559,7 @@ class VoxelModel:
 
     def union_with_model(self, other_model: "VoxelModel", offset_x: int = 0, offset_y: int = 0, offset_z: int = 0) -> None:
         """Combine this model with another model at the given offset."""
-        for (x, y, z), color in other_model.voxels.items():
+        for (x, y, z), color in list(other_model.voxels.items()):
             self.set_voxel(x + offset_x, y + offset_y, z + offset_z, color)
 
     def intersect_region(self, x1: int, y1: int, z1: int, x2: int, y2: int, z2: int) -> None:
@@ -784,127 +785,13 @@ class VoxelModel:
                 self.set_voxel(new_x, new_y, new_z, use_color)
 
 
+IDENTITY_ROTATION = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+VALID_ANGLES = (0, 90, 180, 270)
+
+
 def _chunk(chunk_id: bytes, content: bytes, children: bytes = b"") -> bytes:
     """Encode one .vox chunk with id, content size, children size, content, and children."""
     return chunk_id + struct.pack("<II", len(content), len(children)) + content + children
-
-
-def read_vox_file(filepath: Path) -> VoxelModel:
-    """Read a .vox file into a VoxelModel while preserving unedited chunks in layout."""
-    data = Path(filepath).read_bytes()
-    if data[:4] != b"VOX ":
-        raise ValueError("Invalid .vox file format")
-    version = struct.unpack_from("<I", data, 4)[0]
-    if data[8:12] != b"MAIN":
-        raise ValueError("Expected MAIN chunk")
-    main_content = struct.unpack_from("<I", data, 12)[0]
-
-    chunks = []
-    pos = 20 + main_content
-    while pos + 12 <= len(data):
-        chunk_id = data[pos:pos + 4]
-        n_content, n_children = struct.unpack_from("<II", data, pos + 4)
-        end = pos + 12 + n_content + n_children
-        if end > len(data):
-            raise ValueError(f"Chunk {chunk_id!r} at byte {pos} runs past the end of the file")
-        chunks.append((chunk_id, data[pos + 12:pos + 12 + n_content], data[pos:end]))
-        pos = end
-
-    model = None
-    palette = None
-    spare_rgba = bytes(4)
-    layout = []
-    model_count = 0
-    i = 0
-    while i < len(chunks):
-        chunk_id, content, raw = chunks[i]
-        if chunk_id == b"SIZE":
-            model_count += 1
-        if chunk_id == b"SIZE" and model is None:
-            if i + 1 >= len(chunks) or chunks[i + 1][0] != b"XYZI":
-                raise ValueError("SIZE chunk is not followed by XYZI")
-            size_x, size_y, size_z = struct.unpack_from("<III", content)
-            model = VoxelModel(min(size_x, GRID), min(size_y, GRID), min(size_z, GRID))
-            xyzi = chunks[i + 1][1]
-            num_voxels = struct.unpack_from("<I", xyzi)[0]
-            for j in range(num_voxels):
-                x, y, z, color_index = xyzi[4 + 4 * j:8 + 4 * j]
-                if color_index:
-                    model.voxels[(x, y, z)] = color_index
-            layout.append("MODEL")
-            i += 2
-            continue
-        if chunk_id == b"RGBA":
-            entries = [tuple(content[4 * k:4 * k + 4]) for k in range(256)]
-            palette = [(0, 0, 0, 0)] + entries[:255]
-            spare_rgba = content[1020:1024]
-            layout.append("RGBA")
-        else:
-            layout.append(raw)
-        i += 1
-
-    if model is None:
-        raise ValueError("No model (SIZE and XYZI chunks) in file")
-    if palette is not None:
-        model.palette = palette
-    model.spare_rgba = spare_rgba
-    model.loaded_size = (model.size_x, model.size_y, model.size_z)
-    model.loaded_count = len(model.voxels)
-    model.version = version
-    model.layout = layout
-    model.model_count = model_count
-    return model
-
-
-def write_vox_file(filepath: Path, model: VoxelModel) -> Optional[str]:
-    """Validate and atomically write a VoxelModel to disk, returning any scene placement note."""
-    for (x, y, z), color_index in model.voxels.items():
-        if not (0 <= x < GRID and 0 <= y < GRID and 0 <= z < GRID):
-            raise ValueError(f"Voxel ({x}, {y}, {z}) is outside the 0-255 grid")
-        if not 1 <= color_index <= 255:
-            raise ValueError(f"Voxel ({x}, {y}, {z}) has color index {color_index}, outside 1-255")
-    if len(model.palette) != 256:
-        raise ValueError(f"Palette has {len(model.palette)} entries, expected 256")
-
-    size = model.file_size()
-    layout, note = _keep_scene_placement(model, size)
-
-    model_chunks = (
-        _chunk(b"SIZE", struct.pack("<III", *size))
-        + _chunk(
-            b"XYZI",
-            struct.pack("<I", len(model.voxels))
-            + b"".join(struct.pack("<4B", x, y, z, c) for (x, y, z), c in model.voxels.items()),
-        )
-    )
-    rgba_chunk = _chunk(
-        b"RGBA",
-        b"".join(struct.pack("<4B", *model.palette[i]) for i in range(1, 256)) + model.spare_rgba,
-    )
-
-    children = []
-    for item in layout:
-        if item == "MODEL":
-            children.append(model_chunks)
-        elif item == "RGBA":
-            children.append(rgba_chunk)
-        else:
-            children.append(item)
-    if "RGBA" not in layout:
-        children.append(rgba_chunk)
-    data = b"VOX " + struct.pack("<I", model.version) + _chunk(b"MAIN", b"", b"".join(children))
-
-    filepath = Path(filepath)
-    fd, tmp_path = tempfile.mkstemp(dir=filepath.parent, prefix=f".{filepath.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, filepath)
-    except BaseException:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
-    return note
 
 
 def _read_string(buf: bytes, pos: int) -> Tuple[str, int]:
@@ -931,16 +818,1241 @@ def _pack_dict(values: Dict[str, str]) -> bytes:
     return out
 
 
+def _unpack_rotation(packed: int) -> Tuple[Tuple[int, int, int], Tuple[int, int, int], Tuple[int, int, int]]:
+    """Decode a .vox packed rotation (_r) byte into a 3x3 orthogonal integer matrix."""
+    c0 = packed & 3
+    c1 = (packed >> 2) & 3
+    if c0 == 3 or c1 == 3 or c0 == c1:
+        raise ValueError(f"Invalid packed rotation value: {packed}")
+    c2 = 3 - c0 - c1
+    cols = (c0, c1, c2)
+    signs = [-1 if (packed >> bit) & 1 else 1 for bit in (4, 5, 6)]
+    return tuple(
+        tuple(signs[row] if col == cols[row] else 0 for col in range(3))
+        for row in range(3)
+    )
+
+
+def _pack_rotation(mat: Tuple[Tuple[int, int, int], ...]) -> int:
+    """Encode a 3x3 signed permutation matrix into a .vox packed rotation (_r) byte."""
+    if len(mat) != 3 or any(len(row) != 3 for row in mat):
+        raise ValueError("Rotation matrix must be 3x3")
+    cols = []
+    signs = []
+    for row in mat:
+        nz = [(col, val) for col, val in enumerate(row) if val != 0]
+        if len(nz) != 1 or nz[0][1] not in (-1, 1):
+            raise ValueError(f"Invalid rotation matrix row: {row!r}")
+        cols.append(nz[0][0])
+        signs.append(nz[0][1])
+    if set(cols) != {0, 1, 2}:
+        raise ValueError(f"Rotation matrix columns must permute axes: {cols!r}")
+    packed = cols[0] | (cols[1] << 2)
+    for row_idx, sign in enumerate(signs):
+        if sign < 0:
+            packed |= 1 << (4 + row_idx)
+    return packed
+
+
+def _apply_matrix(mat: Tuple[Tuple[int, int, int], ...], v: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """Multiply a 3x3 integer matrix by a 3D integer vector."""
+    return (
+        mat[0][0] * v[0] + mat[0][1] * v[1] + mat[0][2] * v[2],
+        mat[1][0] * v[0] + mat[1][1] * v[1] + mat[1][2] * v[2],
+        mat[2][0] * v[0] + mat[2][1] * v[1] + mat[2][2] * v[2],
+    )
+
+
+def _matmul(
+    a: Tuple[Tuple[int, int, int], ...],
+    b: Tuple[Tuple[int, int, int], ...],
+) -> Tuple[Tuple[int, int, int], ...]:
+    """Multiply two 3x3 integer matrices."""
+    return tuple(
+        tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3))
+        for i in range(3)
+    )
+
+
+def _axis_rot_matrix(axis: str, degrees: int) -> Tuple[Tuple[int, int, int], ...]:
+    """Return a right-handed 90-degree step rotation matrix around a single axis."""
+    if degrees not in VALID_ANGLES:
+        raise ValueError(f"Rotation degrees must be 0, 90, 180, or 270, not {degrees!r}")
+    step = {
+        "x": ((1, 0, 0), (0, 0, -1), (0, 1, 0)),
+        "y": ((0, 0, 1), (0, 1, 0), (-1, 0, 0)),
+        "z": ((0, -1, 0), (1, 0, 0), (0, 0, 1)),
+    }[axis]
+    mat = IDENTITY_ROTATION
+    for _ in range(degrees // 90):
+        mat = _matmul(step, mat)
+    return mat
+
+
+def _euler_90_matrix(rot_x: int = 0, rot_y: int = 0, rot_z: int = 0) -> Tuple[Tuple[int, int, int], ...]:
+    """Compose right-handed 90-degree step rotations in X -> Y -> Z order."""
+    mx = _axis_rot_matrix("x", rot_x)
+    my = _axis_rot_matrix("y", rot_y)
+    mz = _axis_rot_matrix("z", rot_z)
+    return _matmul(mz, _matmul(my, mx))
+
+
+def _build_matrix_to_euler() -> Dict[Tuple[Tuple[int, int, int], ...], Tuple[int, int, int]]:
+    """Build a canonical lookup table from rotation matrix to (rot_x, rot_y, rot_z)."""
+    combos = sorted(
+        ((rx, ry, rz) for rx in VALID_ANGLES for ry in VALID_ANGLES for rz in VALID_ANGLES),
+        key=lambda t: (sum(1 for a in t if a != 0), t),
+    )
+    table: Dict[Tuple[Tuple[int, int, int], ...], Tuple[int, int, int]] = {}
+    for rx, ry, rz in combos:
+        mat = _euler_90_matrix(rx, ry, rz)
+        if mat not in table:
+            table[mat] = (rx, ry, rz)
+    return table
+
+
+_MATRIX_TO_EULER = _build_matrix_to_euler()
+
+
+def _matrix_to_euler(mat: Tuple[Tuple[int, int, int], ...]) -> Optional[Tuple[int, int, int]]:
+    """Return canonical (rot_x, rot_y, rot_z) for a proper 90-degree step rotation matrix."""
+    return _MATRIX_TO_EULER.get(mat)
+
+
 def _rotate(packed: int, v: Tuple[int, int, int]) -> Tuple[int, int, int]:
     """Apply a .vox packed rotation matrix (_r) to a 3D integer vector."""
-    columns = (packed & 3, (packed >> 2) & 3)
-    columns += (3 - columns[0] - columns[1],)
-    signs = [-1 if packed >> bit & 1 else 1 for bit in (4, 5, 6)]
-    return tuple(signs[row] * v[columns[row]] for row in range(3))
+    return _apply_matrix(_unpack_rotation(packed), v)
+
+
+def _parse_t(value: Optional[str]) -> Tuple[int, int, int]:
+    """Parse a space-separated translation string into a 3D integer tuple."""
+    if not value:
+        return (0, 0, 0)
+    parts = [int(c) for c in value.split()]
+    if len(parts) != 3:
+        raise ValueError(f"Expected 3 coordinates in _t, got {value!r}")
+    return (parts[0], parts[1], parts[2])
+
+
+def _format_t(t: Tuple[int, int, int]) -> str:
+    """Format a 3D integer translation tuple into a _t string."""
+    return f"{t[0]} {t[1]} {t[2]}"
+
+
+def _parse_trn(item: bytes) -> Dict[str, Any]:
+    """Parse an nTRN chunk into structured fields."""
+    n_content = struct.unpack_from("<I", item, 4)[0]
+    node_id = struct.unpack_from("<i", item, 12)[0]
+    attributes, pos = _read_dict(item, 16)
+    child_id, reserved_id, layer_id, num_frames = struct.unpack_from("<iiii", item, pos)
+    pos += 16
+    frames = []
+    for _ in range(num_frames):
+        frame, pos = _read_dict(item, pos)
+        frames.append(frame)
+    return {
+        "kind": "nTRN",
+        "node_id": node_id,
+        "attributes": attributes,
+        "child_id": child_id,
+        "reserved_id": reserved_id,
+        "layer_id": layer_id,
+        "frames": frames,
+        "trailing": item[12 + n_content:],
+    }
+
+
+def _pack_trn(trn: Dict[str, Any]) -> bytes:
+    """Serialize a structured nTRN dictionary back into chunk bytes."""
+    frames = trn["frames"] or [{}]
+    content = (
+        struct.pack("<i", trn["node_id"])
+        + _pack_dict(trn["attributes"])
+        + struct.pack("<iiii", trn["child_id"], trn["reserved_id"], trn["layer_id"], len(frames))
+        + b"".join(_pack_dict(frame) for frame in frames)
+    )
+    return _chunk(b"nTRN", content, trn.get("trailing", b""))
+
+
+def _parse_grp(item: bytes) -> Dict[str, Any]:
+    """Parse an nGRP chunk into structured fields."""
+    n_content = struct.unpack_from("<I", item, 4)[0]
+    node_id = struct.unpack_from("<i", item, 12)[0]
+    attributes, pos = _read_dict(item, 16)
+    num_children = struct.unpack_from("<i", item, pos)[0]
+    pos += 4
+    children = [struct.unpack_from("<i", item, pos + 4 * i)[0] for i in range(num_children)]
+    return {
+        "kind": "nGRP",
+        "node_id": node_id,
+        "attributes": attributes,
+        "children": children,
+        "trailing": item[12 + n_content:],
+    }
+
+
+def _pack_grp(grp: Dict[str, Any]) -> bytes:
+    """Serialize a structured nGRP dictionary back into chunk bytes."""
+    content = (
+        struct.pack("<i", grp["node_id"])
+        + _pack_dict(grp["attributes"])
+        + struct.pack("<i", len(grp["children"]))
+        + b"".join(struct.pack("<i", c) for c in grp["children"])
+    )
+    return _chunk(b"nGRP", content, grp.get("trailing", b""))
+
+
+def _parse_shp(item: bytes) -> Dict[str, Any]:
+    """Parse an nSHP chunk into structured fields."""
+    n_content = struct.unpack_from("<I", item, 4)[0]
+    node_id = struct.unpack_from("<i", item, 12)[0]
+    attributes, pos = _read_dict(item, 16)
+    num_models = struct.unpack_from("<i", item, pos)[0]
+    pos += 4
+    models = []
+    for _ in range(num_models):
+        model_id = struct.unpack_from("<i", item, pos)[0]
+        model_attrs, pos = _read_dict(item, pos + 4)
+        models.append((model_id, model_attrs))
+    return {
+        "kind": "nSHP",
+        "node_id": node_id,
+        "attributes": attributes,
+        "models": models,
+        "trailing": item[12 + n_content:],
+    }
+
+
+def _pack_shp(shp: Dict[str, Any]) -> bytes:
+    """Serialize a structured nSHP dictionary back into chunk bytes."""
+    content = (
+        struct.pack("<i", shp["node_id"])
+        + _pack_dict(shp["attributes"])
+        + struct.pack("<i", len(shp["models"]))
+        + b"".join(struct.pack("<i", mid) + _pack_dict(attrs) for mid, attrs in shp["models"])
+    )
+    return _chunk(b"nSHP", content, shp.get("trailing", b""))
+
+
+def _parse_layr(item: bytes) -> Dict[str, Any]:
+    """Parse a LAYR chunk into structured fields."""
+    n_content = struct.unpack_from("<I", item, 4)[0]
+    layer_id = struct.unpack_from("<i", item, 12)[0]
+    attributes, pos = _read_dict(item, 16)
+    reserved_id = struct.unpack_from("<i", item, pos)[0]
+    return {
+        "kind": "LAYR",
+        "layer_id": layer_id,
+        "attributes": attributes,
+        "reserved_id": reserved_id,
+        "trailing": item[12 + n_content:],
+    }
+
+
+def _pack_layr(layr: Dict[str, Any]) -> bytes:
+    """Serialize a structured LAYR dictionary back into chunk bytes."""
+    content = (
+        struct.pack("<i", layr["layer_id"])
+        + _pack_dict(layr["attributes"])
+        + struct.pack("<i", layr["reserved_id"])
+    )
+    return _chunk(b"LAYR", content, layr.get("trailing", b""))
+
+
+class VoxScene:
+    """Container for one or more VoxelModel chunks, shared palette, and scene graph."""
+
+    def __init__(
+        self,
+        models: Optional[List[VoxelModel]] = None,
+        palette: Optional[List[Tuple[int, int, int, int]]] = None,
+        spare_rgba: bytes = b"\x00\x00\x00\x00",
+        version: int = 150,
+        layout: Optional[list] = None,
+    ):
+        if models is None:
+            models = [VoxelModel(1, 1, 1)]
+        if not models:
+            raise ValueError("VoxScene must contain at least one model")
+        self.models: List[VoxelModel] = list(models)
+        self.palette: List[Tuple[int, int, int, int]] = (
+            list(palette) if palette is not None else list(self.models[0].palette)
+        )
+        self.spare_rgba = spare_rgba
+        self.version = version
+        self.layout: list = list(layout) if layout is not None else ["MODELS", "RGBA"]
+        self._sync_models()
+
+    def _sync_models(self) -> None:
+        """Keep shared palette, model_count, and version synchronized across all models."""
+        count = len(self.models)
+        for model in self.models:
+            model.palette = self.palette
+            model.model_count = count
+            model.version = self.version
+            model.spare_rgba = self.spare_rgba
+
+    def get_model(self, model_index: int = 0) -> VoxelModel:
+        """Return the VoxelModel at model_index or raise ValueError if out of range."""
+        if not 0 <= model_index < len(self.models):
+            raise ValueError(
+                f"Model index {model_index} is out of range (0-{len(self.models) - 1})"
+            )
+        return self.models[model_index]
+
+    def _has_scene_chunks(self) -> bool:
+        """Return True if layout contains any scene graph node chunks."""
+        return any(
+            isinstance(item, bytes) and item[:4] in (b"nTRN", b"nGRP", b"nSHP")
+            for item in self.layout
+        )
+
+    def _parse_scene_chunks(self) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]], list]:
+        """Parse nTRN, nGRP, nSHP, and LAYR chunks from layout."""
+        nodes: Dict[int, Dict[str, Any]] = {}
+        layers: Dict[int, Dict[str, Any]] = {}
+        entries = []
+        for idx, item in enumerate(self.layout):
+            if not isinstance(item, bytes):
+                entries.append(("raw", item))
+                continue
+            cid = item[:4]
+            if cid == b"nTRN":
+                parsed = _parse_trn(item)
+                nodes[parsed["node_id"]] = parsed
+                entries.append(("node", parsed["node_id"]))
+            elif cid == b"nGRP":
+                parsed = _parse_grp(item)
+                nodes[parsed["node_id"]] = parsed
+                entries.append(("node", parsed["node_id"]))
+            elif cid == b"nSHP":
+                parsed = _parse_shp(item)
+                nodes[parsed["node_id"]] = parsed
+                entries.append(("node", parsed["node_id"]))
+            elif cid == b"LAYR":
+                parsed = _parse_layr(item)
+                layers[parsed["layer_id"]] = parsed
+                entries.append(("layer", parsed["layer_id"]))
+            else:
+                entries.append(("raw", item))
+        return nodes, layers, entries
+
+    def _rebuild_layout(
+        self,
+        nodes: Dict[int, Dict[str, Any]],
+        layers: Dict[int, Dict[str, Any]],
+        entries: list,
+        extra_nodes: Optional[List[Dict[str, Any]]] = None,
+        extra_layers: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Reconstruct layout preserving non-scene chunk order while writing updated nodes and layers."""
+        packers = {
+            "nTRN": _pack_trn,
+            "nGRP": _pack_grp,
+            "nSHP": _pack_shp,
+        }
+        new_layout = []
+        seen_nodes = set()
+        seen_layers = set()
+        for kind, val in entries:
+            if kind == "raw":
+                new_layout.append(val)
+            elif kind == "node":
+                if val in nodes and val not in seen_nodes:
+                    node = nodes[val]
+                    new_layout.append(packers[node["kind"]](node))
+                    seen_nodes.add(val)
+            elif kind == "layer":
+                if val in layers and val not in seen_layers:
+                    new_layout.append(_pack_layr(layers[val]))
+                    seen_layers.add(val)
+
+        pending_nodes = [
+            packers[n["kind"]](n)
+            for n in (extra_nodes or [])
+            if n["node_id"] in nodes and n["node_id"] not in seen_nodes
+        ]
+        pending_layers = [
+            _pack_layr(layr)
+            for layr in (extra_layers or [])
+            if layr["layer_id"] in layers and layr["layer_id"] not in seen_layers
+        ]
+
+        if pending_nodes or pending_layers:
+            insert_at = len(new_layout)
+            for i, item in enumerate(new_layout):
+                if item == "RGBA":
+                    insert_at = i
+                    break
+            new_layout[insert_at:insert_at] = pending_nodes + pending_layers
+        self.layout = new_layout
+
+    def _next_node_id(self, nodes: Dict[int, Dict[str, Any]]) -> int:
+        """Return the smallest unused non-negative node_id."""
+        candidate = 0
+        while candidate in nodes:
+            candidate += 1
+        return candidate
+
+    def _find_root_node_id(self, nodes: Dict[int, Dict[str, Any]]) -> Optional[int]:
+        """Return the root scene graph node_id (not referenced as a child by any node)."""
+        if not nodes:
+            return None
+        children = set()
+        for node in nodes.values():
+            if node["kind"] == "nTRN":
+                children.add(node["child_id"])
+            elif node["kind"] == "nGRP":
+                children.update(node["children"])
+        roots = sorted(nid for nid in nodes if nid not in children)
+        if 0 in roots:
+            return 0
+        if roots:
+            return roots[0]
+        return 0 if 0 in nodes else min(nodes)
+
+    def _ensure_scene_graph(self) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]], list, int]:
+        """Ensure layout has a valid scene graph with a root nGRP, returning (nodes, layers, entries, root_grp_id)."""
+        if not self._has_scene_chunks():
+            nodes: Dict[int, Dict[str, Any]] = {}
+            layers: Dict[int, Dict[str, Any]] = {}
+            created_nodes: List[Dict[str, Any]] = []
+            children_ids = []
+            for idx, model in enumerate(self.models):
+                size = model.file_size()
+                trn_id = 2 + 2 * idx
+                shp_id = 3 + 2 * idx
+                children_ids.append(trn_id)
+                t = (size[0] // 2, size[1] // 2, size[2] // 2)
+                trn = {
+                    "kind": "nTRN",
+                    "node_id": trn_id,
+                    "attributes": {},
+                    "child_id": shp_id,
+                    "reserved_id": -1,
+                    "layer_id": 0,
+                    "frames": [{"_t": _format_t(t)}],
+                    "trailing": b"",
+                }
+                shp = {
+                    "kind": "nSHP",
+                    "node_id": shp_id,
+                    "attributes": {},
+                    "models": [(idx, {})],
+                    "trailing": b"",
+                }
+                nodes[trn_id] = trn
+                nodes[shp_id] = shp
+                created_nodes.extend((trn, shp))
+                model.loaded_size = size
+                model.shift = (0, 0, 0)
+
+            root_trn = {
+                "kind": "nTRN",
+                "node_id": 0,
+                "attributes": {},
+                "child_id": 1,
+                "reserved_id": -1,
+                "layer_id": -1,
+                "frames": [{}],
+                "trailing": b"",
+            }
+            root_grp = {
+                "kind": "nGRP",
+                "node_id": 1,
+                "attributes": {},
+                "children": children_ids,
+                "trailing": b"",
+            }
+            nodes[0] = root_trn
+            nodes[1] = root_grp
+            all_created = [root_trn, root_grp] + created_nodes
+            for i, item in enumerate(self.layout):
+                if isinstance(item, bytes) and item[:4] == b"LAYR":
+                    parsed = _parse_layr(item)
+                    layers[parsed["layer_id"]] = parsed
+            entries = []
+            inserted = False
+            for item in self.layout:
+                if isinstance(item, bytes) and item[:4] == b"LAYR":
+                    entries.append(("layer", _parse_layr(item)["layer_id"]))
+                    continue
+                entries.append(("raw", item))
+                if item == "MODELS" and not inserted:
+                    for n in all_created:
+                        entries.append(("node", n["node_id"]))
+                    inserted = True
+            if not inserted:
+                for n in all_created:
+                    entries.append(("node", n["node_id"]))
+            self._rebuild_layout(nodes, layers, entries)
+            return nodes, layers, entries, 1
+
+        try:
+            nodes, layers, entries = self._parse_scene_chunks()
+        except (struct.error, ValueError, KeyError) as exc:
+            raise ValueError("Cannot modify malformed scene graph chunks in file") from exc
+
+        extra_nodes: List[Dict[str, Any]] = []
+        root_id = self._find_root_node_id(nodes)
+        if root_id is None:
+            raise ValueError("Cannot modify scene graph without root node")
+
+        root_node = nodes[root_id]
+        if root_node["kind"] == "nGRP":
+            return nodes, layers, entries, root_id
+
+        if root_node["kind"] == "nTRN":
+            child = nodes.get(root_node["child_id"])
+            if child is not None and child["kind"] == "nGRP":
+                return nodes, layers, entries, child["node_id"]
+            if child is not None and child["kind"] == "nSHP":
+                grp_id = self._next_node_id(nodes)
+                nodes[grp_id] = {"kind": "nGRP", "node_id": grp_id, "attributes": {}, "children": [], "trailing": b""}
+                wrap_id = self._next_node_id(nodes)
+                wrap_trn = {
+                    "kind": "nTRN",
+                    "node_id": wrap_id,
+                    "attributes": dict(root_node["attributes"]),
+                    "child_id": child["node_id"],
+                    "reserved_id": -1,
+                    "layer_id": root_node["layer_id"] if root_node["layer_id"] >= 0 else 0,
+                    "frames": [dict(f) for f in root_node["frames"]],
+                    "trailing": b"",
+                }
+                nodes[wrap_id] = wrap_trn
+                nodes[grp_id]["children"] = [wrap_id]
+                root_node["child_id"] = grp_id
+                root_node["attributes"] = {}
+                root_node["layer_id"] = -1
+                root_node["frames"] = [{}]
+                extra_nodes.extend((nodes[grp_id], wrap_trn))
+                self._rebuild_layout(nodes, layers, entries, extra_nodes=extra_nodes)
+                nodes, layers, entries = self._parse_scene_chunks()
+                return nodes, layers, entries, grp_id
+
+        grp_nodes = [nid for nid, n in nodes.items() if n["kind"] == "nGRP"]
+        if grp_nodes:
+            return nodes, layers, entries, grp_nodes[0]
+
+        grp_id = self._next_node_id(nodes)
+        nodes[grp_id] = {"kind": "nGRP", "node_id": grp_id, "attributes": {}, "children": [], "trailing": b""}
+        trn_id = self._next_node_id(nodes)
+        nodes[trn_id] = {
+            "kind": "nTRN",
+            "node_id": trn_id,
+            "attributes": {},
+            "child_id": grp_id,
+            "reserved_id": -1,
+            "layer_id": -1,
+            "frames": [{}],
+            "trailing": b"",
+        }
+        extra_nodes.extend((nodes[trn_id], nodes[grp_id]))
+        self._rebuild_layout(nodes, layers, entries, extra_nodes=extra_nodes)
+        nodes, layers, entries = self._parse_scene_chunks()
+        return nodes, layers, entries, grp_id
+
+    def _find_model_primary_trn(
+        self,
+        nodes: Dict[int, Dict[str, Any]],
+        model_index: int,
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Find (trn_id, shp_id) referencing model_index."""
+        shp_candidates = [
+            nid
+            for nid, node in nodes.items()
+            if node["kind"] == "nSHP" and any(mid == model_index for mid, _ in node["models"])
+        ]
+        if not shp_candidates:
+            return None, None
+        preferred_shps = sorted(
+            shp_candidates,
+            key=lambda sid: (len(nodes[sid]["models"]), sid),
+        )
+        for shp_id in preferred_shps:
+            for nid, node in nodes.items():
+                if node["kind"] == "nTRN" and node["child_id"] == shp_id:
+                    return nid, shp_id
+        return None, preferred_shps[0]
+
+    def _ensure_dedicated_model_trn(
+        self,
+        nodes: Dict[int, Dict[str, Any]],
+        layers: Dict[int, Dict[str, Any]],
+        entries: list,
+        root_grp_id: int,
+        model_index: int,
+    ) -> Tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]], list, int, int, List[Dict[str, Any]]]:
+        """Ensure model_index has a dedicated nTRN -> nSHP pair and return updated structures."""
+        trn_id, shp_id = self._find_model_primary_trn(nodes, model_index)
+        extra_nodes: List[Dict[str, Any]] = []
+        if trn_id is not None and shp_id is not None and len(nodes[shp_id]["models"]) == 1:
+            return nodes, layers, entries, trn_id, shp_id, extra_nodes
+
+        model = self.models[model_index]
+        size = model.file_size()
+        t = (size[0] // 2, size[1] // 2, size[2] // 2)
+        new_trn_id = self._next_node_id(nodes)
+        nodes[new_trn_id] = {
+            "kind": "nTRN",
+            "node_id": new_trn_id,
+            "attributes": {},
+            "child_id": -1,
+            "reserved_id": -1,
+            "layer_id": 0,
+            "frames": [{"_t": _format_t(t)}],
+            "trailing": b"",
+        }
+        if shp_id is not None and trn_id is None and len(nodes[shp_id]["models"]) == 1:
+            new_shp_id = shp_id
+        else:
+            new_shp_id = self._next_node_id(nodes)
+            nodes[new_shp_id] = {
+                "kind": "nSHP",
+                "node_id": new_shp_id,
+                "attributes": {},
+                "models": [(model_index, {})],
+                "trailing": b"",
+            }
+            extra_nodes.append(nodes[new_shp_id])
+            if shp_id is not None and len(nodes[shp_id]["models"]) > 1:
+                nodes[shp_id]["models"] = [
+                    (mid, attrs) for mid, attrs in nodes[shp_id]["models"] if mid != model_index
+                ]
+        nodes[new_trn_id]["child_id"] = new_shp_id
+        extra_nodes.append(nodes[new_trn_id])
+        nodes[root_grp_id]["children"].append(new_trn_id)
+        return nodes, layers, entries, new_trn_id, new_shp_id, extra_nodes
+
+    def add_model(
+        self,
+        width: int = 10,
+        depth: int = 10,
+        height: int = 10,
+        name: str = "",
+        pos_x: int = 0,
+        pos_y: int = 0,
+        pos_z: int = 0,
+        layer_id: int = 0,
+    ) -> int:
+        """Add a new model to the scene and place it at world origin (pos_x, pos_y, pos_z)."""
+        nodes, layers, entries, root_grp_id = self._ensure_scene_graph()
+        model = VoxelModel(width, depth, height)
+        size = model.file_size()
+        model.loaded_size = size
+        model_index = len(self.models)
+        self.models.append(model)
+        self._sync_models()
+
+        trn_id = self._next_node_id(nodes)
+        nodes[trn_id] = {
+            "kind": "nTRN",
+            "node_id": trn_id,
+            "attributes": {"_name": name} if name else {},
+            "child_id": -1,
+            "reserved_id": -1,
+            "layer_id": layer_id,
+            "frames": [{"_t": _format_t((pos_x + size[0] // 2, pos_y + size[1] // 2, pos_z + size[2] // 2))}],
+            "trailing": b"",
+        }
+        shp_id = self._next_node_id(nodes)
+        nodes[shp_id] = {
+            "kind": "nSHP",
+            "node_id": shp_id,
+            "attributes": {},
+            "models": [(model_index, {})],
+            "trailing": b"",
+        }
+        nodes[trn_id]["child_id"] = shp_id
+        nodes[root_grp_id]["children"].append(trn_id)
+        self._rebuild_layout(nodes, layers, entries, extra_nodes=[nodes[trn_id], nodes[shp_id]])
+        return model_index
+
+    def duplicate_model(
+        self,
+        source_model_index: int = 0,
+        name: Optional[str] = None,
+        pos_x: Optional[int] = None,
+        pos_y: Optional[int] = None,
+        pos_z: Optional[int] = None,
+        layer_id: Optional[int] = None,
+    ) -> int:
+        """Duplicate a model in the scene, optionally overriding its name, origin, or layer."""
+        src = self.get_model(source_model_index)
+        nodes, layers, entries, root_grp_id = self._ensure_scene_graph()
+
+        src_trn_id, _ = self._find_model_primary_trn(nodes, source_model_index)
+        src_size = src.file_size()
+        src_name = ""
+        src_layer = 0
+        src_mat = IDENTITY_ROTATION
+        src_origin = (0, 0, 0)
+        src_r_str: Optional[str] = None
+
+        if src_trn_id is not None:
+            src_trn = nodes[src_trn_id]
+            src_name = src_trn["attributes"].get("_name", "")
+            src_layer = src_trn["layer_id"] if src_trn["layer_id"] >= 0 else 0
+            frame = src_trn["frames"][0] if src_trn["frames"] else {}
+            src_r_str = frame.get("_r")
+            src_mat = _unpack_rotation(int(src_r_str)) if src_r_str is not None else IDENTITY_ROTATION
+            src_t = _parse_t(frame.get("_t"))
+            half = _apply_matrix(src_mat, (src_size[0] // 2, src_size[1] // 2, src_size[2] // 2))
+            src_origin = (src_t[0] - half[0], src_t[1] - half[1], src_t[2] - half[2])
+
+        dup = VoxelModel(src.size_x, src.size_y, src.size_z)
+        dup.voxels = dict(src.voxels)
+        dup.loaded_size = dup.file_size()
+        dup.loaded_count = len(dup.voxels)
+        new_index = len(self.models)
+        self.models.append(dup)
+        self._sync_models()
+
+        use_name = src_name if name is None else name
+        use_layer = src_layer if layer_id is None else layer_id
+        use_origin = (
+            src_origin[0] if pos_x is None else pos_x,
+            src_origin[1] if pos_y is None else pos_y,
+            src_origin[2] if pos_z is None else pos_z,
+        )
+        half = _apply_matrix(src_mat, (src_size[0] // 2, src_size[1] // 2, src_size[2] // 2))
+        new_t = (use_origin[0] + half[0], use_origin[1] + half[1], use_origin[2] + half[2])
+        new_frame: Dict[str, str] = {"_t": _format_t(new_t)}
+        if src_r_str is not None:
+            new_frame["_r"] = src_r_str
+
+        trn_id = self._next_node_id(nodes)
+        nodes[trn_id] = {
+            "kind": "nTRN",
+            "node_id": trn_id,
+            "attributes": {"_name": use_name} if use_name else {},
+            "child_id": -1,
+            "reserved_id": -1,
+            "layer_id": use_layer,
+            "frames": [new_frame],
+            "trailing": b"",
+        }
+        shp_id = self._next_node_id(nodes)
+        nodes[shp_id] = {
+            "kind": "nSHP",
+            "node_id": shp_id,
+            "attributes": {},
+            "models": [(new_index, {})],
+            "trailing": b"",
+        }
+        nodes[trn_id]["child_id"] = shp_id
+        nodes[root_grp_id]["children"].append(trn_id)
+        self._rebuild_layout(nodes, layers, entries, extra_nodes=[nodes[trn_id], nodes[shp_id]])
+        return new_index
+
+    def remove_model(self, model_index: int) -> None:
+        """Remove a model and its scene graph nodes, reindexing remaining model references."""
+        if len(self.models) <= 1:
+            raise ValueError("Cannot remove the last remaining model from a file")
+        if not 0 <= model_index < len(self.models):
+            raise ValueError(
+                f"Model index {model_index} is out of range (0-{len(self.models) - 1})"
+            )
+
+        if self._has_scene_chunks():
+            try:
+                nodes, layers, entries = self._parse_scene_chunks()
+            except (struct.error, ValueError, KeyError) as exc:
+                raise ValueError("Cannot modify malformed scene graph chunks in file") from exc
+
+            empty_shps = set()
+            for node in nodes.values():
+                if node["kind"] == "nSHP":
+                    updated = []
+                    for mid, attrs in node["models"]:
+                        if mid == model_index:
+                            continue
+                        updated.append((mid - 1 if mid > model_index else mid, attrs))
+                    node["models"] = updated
+                    if not updated:
+                        empty_shps.add(node["node_id"])
+
+            removed_trns = {
+                nid
+                for nid, node in nodes.items()
+                if node["kind"] == "nTRN" and node["child_id"] in empty_shps
+            }
+            for nid in empty_shps | removed_trns:
+                nodes.pop(nid, None)
+            for node in nodes.values():
+                if node["kind"] == "nGRP":
+                    node["children"] = [c for c in node["children"] if c not in removed_trns]
+            self._rebuild_layout(nodes, layers, entries)
+
+        self.models.pop(model_index)
+        self._sync_models()
+
+    def set_model_transform(
+        self,
+        model_index: int = 0,
+        name: Optional[str] = None,
+        pos_x: Optional[int] = None,
+        pos_y: Optional[int] = None,
+        pos_z: Optional[int] = None,
+        pivot: str = "origin",
+        rot_x: Optional[int] = None,
+        rot_y: Optional[int] = None,
+        rot_z: Optional[int] = None,
+        layer_id: Optional[int] = None,
+        hidden: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Update name, world position, 90-degree step rotation, layer, or visibility of a model."""
+        model = self.get_model(model_index)
+        if pivot not in ("origin", "center"):
+            raise ValueError(f"Pivot must be 'origin' or 'center', not {pivot!r}")
+        if layer_id is not None and not 0 <= layer_id <= 255:
+            raise ValueError(f"Layer id {layer_id} is outside 0-255")
+
+        nodes, layers, entries, root_grp_id = self._ensure_scene_graph()
+        nodes, layers, entries, trn_id, _, extra_nodes = self._ensure_dedicated_model_trn(
+            nodes, layers, entries, root_grp_id, model_index
+        )
+        trn = nodes[trn_id]
+        if not trn["frames"]:
+            trn["frames"] = [{}]
+        frame = trn["frames"][0]
+
+        size = model.file_size()
+        half_raw = (size[0] // 2, size[1] // 2, size[2] // 2)
+        cur_mat = _unpack_rotation(int(frame["_r"])) if "_r" in frame else IDENTITY_ROTATION
+        cur_t = _parse_t(frame.get("_t"))
+        cur_half = _apply_matrix(cur_mat, half_raw)
+        cur_origin = (cur_t[0] - cur_half[0], cur_t[1] - cur_half[1], cur_t[2] - cur_half[2])
+
+        if any(r is not None for r in (rot_x, rot_y, rot_z)):
+            new_mat = _euler_90_matrix(rot_x or 0, rot_y or 0, rot_z or 0)
+            packed_r = _pack_rotation(new_mat)
+            if packed_r == 4:
+                frame.pop("_r", None)
+            else:
+                frame["_r"] = str(packed_r)
+        else:
+            new_mat = cur_mat
+
+        if pivot == "center":
+            new_t = (
+                cur_t[0] if pos_x is None else pos_x,
+                cur_t[1] if pos_y is None else pos_y,
+                cur_t[2] if pos_z is None else pos_z,
+            )
+            new_half = _apply_matrix(new_mat, half_raw)
+            new_origin = (new_t[0] - new_half[0], new_t[1] - new_half[1], new_t[2] - new_half[2])
+        else:
+            new_origin = (
+                cur_origin[0] if pos_x is None else pos_x,
+                cur_origin[1] if pos_y is None else pos_y,
+                cur_origin[2] if pos_z is None else pos_z,
+            )
+            new_half = _apply_matrix(new_mat, half_raw)
+            new_t = (new_origin[0] + new_half[0], new_origin[1] + new_half[1], new_origin[2] + new_half[2])
+
+        frame["_t"] = _format_t(new_t)
+
+        if name is not None:
+            if name == "":
+                trn["attributes"].pop("_name", None)
+            else:
+                trn["attributes"]["_name"] = name
+        if layer_id is not None:
+            trn["layer_id"] = layer_id
+        if hidden is not None:
+            if hidden:
+                trn["attributes"]["_hidden"] = "1"
+            else:
+                trn["attributes"].pop("_hidden", None)
+
+        self._rebuild_layout(nodes, layers, entries, extra_nodes=extra_nodes)
+        euler = _matrix_to_euler(new_mat)
+        return {
+            "model_index": model_index,
+            "name": trn["attributes"].get("_name", ""),
+            "origin": new_origin,
+            "t": new_t,
+            "rotation": euler,
+            "layer_id": trn["layer_id"],
+            "hidden": trn["attributes"].get("_hidden") == "1",
+        }
+
+    def set_layer(
+        self,
+        layer_id: int,
+        name: Optional[str] = None,
+        color: Optional[Tuple[int, int, int]] = None,
+        hidden: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Create or update a LAYR chunk in the scene."""
+        if not 0 <= layer_id <= 255:
+            raise ValueError(f"Layer id {layer_id} is outside 0-255")
+        if color is not None:
+            for c in color:
+                if not 0 <= c <= 255:
+                    raise ValueError(f"Layer colour component {c} is outside 0-255")
+
+        nodes, layers, entries, _ = self._ensure_scene_graph()
+        extra_layers: List[Dict[str, Any]] = []
+        if layer_id in layers:
+            layr = layers[layer_id]
+        else:
+            layr = {
+                "kind": "LAYR",
+                "layer_id": layer_id,
+                "attributes": {},
+                "reserved_id": -1,
+                "trailing": b"",
+            }
+            layers[layer_id] = layr
+            extra_layers.append(layr)
+
+        if name is not None:
+            if name == "":
+                layr["attributes"].pop("_name", None)
+            else:
+                layr["attributes"]["_name"] = name
+        if color is not None:
+            layr["attributes"]["_color"] = f"{color[0]} {color[1]} {color[2]}"
+        if hidden is not None:
+            if hidden:
+                layr["attributes"]["_hidden"] = "1"
+            else:
+                layr["attributes"].pop("_hidden", None)
+
+        self._rebuild_layout(nodes, layers, entries, extra_layers=extra_layers)
+        return {
+            "layer_id": layer_id,
+            "name": layr["attributes"].get("_name", ""),
+            "color": layr["attributes"].get("_color"),
+            "hidden": layr["attributes"].get("_hidden") == "1",
+        }
+
+    def optimize_palette(self) -> int:
+        """Compact all colours used across all models to indices 1..N, synchronizing MATL chunks."""
+        used_set = set()
+        for model in self.models:
+            used_set.update(model.voxels.values())
+        used = sorted(used_set)
+        order = used + [i for i in range(1, 256) if i not in used_set]
+        new_index = {old: new for new, old in enumerate(order, start=1)}
+
+        for model in self.models:
+            model.voxels = {pos: new_index[c] for pos, c in model.voxels.items()}
+
+        new_palette = [self.palette[0]] + [self.palette[old] for old in order]
+        self.palette[:] = new_palette
+
+        layout = []
+        for item in self.layout:
+            if isinstance(item, bytes) and item[:4] == b"MATL":
+                material = struct.unpack_from("<i", item, 12)[0]
+                if material in new_index:
+                    item = item[:12] + struct.pack("<i", new_index[material]) + item[16:]
+            layout.append(item)
+        self.layout = layout
+        self._sync_models()
+        return len(used)
+
+    def _collect_placed_instances(self) -> Tuple[List[Dict[str, Any]], Dict[int, Dict[str, Any]], bool]:
+        """Traverse the scene graph and return placed instances and layer metadata."""
+        if not self._has_scene_chunks():
+            return [], {}, False
+        try:
+            nodes, layers, _ = self._parse_scene_chunks()
+        except (struct.error, ValueError, KeyError):
+            return [], {}, False
+
+        root_id = self._find_root_node_id(nodes)
+        if root_id is None:
+            return [], layers, False
+
+        hidden_layers = {
+            lid for lid, layr in layers.items() if layr["attributes"].get("_hidden") == "1"
+        }
+        instances: List[Dict[str, Any]] = []
+
+        def visit(
+            node_id: int,
+            acc_mat: Tuple[Tuple[int, int, int], ...],
+            acc_t: Tuple[int, int, int],
+            inherited_name: str,
+            inherited_layer: int,
+            inherited_hidden: bool,
+            visiting: set,
+        ) -> None:
+            if node_id in visiting or node_id not in nodes:
+                return
+            node = nodes[node_id]
+            visiting = visiting | {node_id}
+            kind = node["kind"]
+            if kind == "nTRN":
+                attrs = node["attributes"]
+                layer_id = node["layer_id"] if node["layer_id"] >= 0 else inherited_layer
+                is_hidden = inherited_hidden or attrs.get("_hidden") == "1" or (layer_id in hidden_layers)
+                frame = node["frames"][0] if node["frames"] else {}
+                mat = _unpack_rotation(int(frame["_r"])) if "_r" in frame else IDENTITY_ROTATION
+                t = _parse_t(frame.get("_t"))
+                rot_t = _apply_matrix(acc_mat, t)
+                new_t = (acc_t[0] + rot_t[0], acc_t[1] + rot_t[1], acc_t[2] + rot_t[2])
+                new_mat = _matmul(acc_mat, mat)
+                name = attrs.get("_name", inherited_name)
+                visit(node["child_id"], new_mat, new_t, name, layer_id, is_hidden, visiting)
+            elif kind == "nGRP":
+                for cid in node["children"]:
+                    visit(cid, acc_mat, acc_t, inherited_name, inherited_layer, inherited_hidden, visiting)
+            elif kind == "nSHP":
+                if not node["models"]:
+                    return
+                model_id = node["models"][0][0]
+                if not 0 <= model_id < len(self.models):
+                    return
+                m = self.models[model_id]
+                size = m.file_size()
+                half = _apply_matrix(acc_mat, (size[0] // 2, size[1] // 2, size[2] // 2))
+                origin = (acc_t[0] - half[0], acc_t[1] - half[1], acc_t[2] - half[2])
+                instances.append({
+                    "model_index": model_id,
+                    "name": inherited_name,
+                    "mat": acc_mat,
+                    "t": acc_t,
+                    "origin": origin,
+                    "rotation": _matrix_to_euler(acc_mat),
+                    "layer_id": inherited_layer if inherited_layer >= 0 else 0,
+                    "hidden": inherited_hidden,
+                })
+
+        visit(root_id, IDENTITY_ROTATION, (0, 0, 0), "", 0, False, set())
+        return instances, layers, True
+
+    def describe_scene(self) -> Dict[str, Any]:
+        """Return structured metadata for every model and layer in the scene."""
+        instances, layers, has_graph = self._collect_placed_instances()
+        by_model: Dict[int, List[Dict[str, Any]]] = {}
+        for inst in instances:
+            by_model.setdefault(inst["model_index"], []).append(inst)
+
+        model_infos = []
+        for idx, model in enumerate(self.models):
+            size = model.file_size()
+            inst_list = by_model.get(idx, [])
+            primary = inst_list[0] if inst_list else None
+            world_bounds = None
+            if primary is not None and model.voxels:
+                mat = primary["mat"]
+                t = primary["t"]
+                cx, cy, cz = size[0] // 2, size[1] // 2, size[2] // 2
+                wxs, wys, wzs = [], [], []
+                for x, y, z in model.voxels:
+                    wx, wy, wz = _apply_matrix(mat, (x - cx, y - cy, z - cz))
+                    wxs.append(wx + t[0])
+                    wys.append(wy + t[1])
+                    wzs.append(wz + t[2])
+                world_bounds = ((min(wxs), min(wys), min(wzs)), (max(wxs), max(wys), max(wzs)))
+
+            model_infos.append({
+                "model_index": idx,
+                "name": primary["name"] if primary else "",
+                "size": size,
+                "voxel_count": model.get_voxel_count(),
+                "colors_used": len(set(model.voxels.values())),
+                "extent": model.get_extent() if model.voxels else None,
+                "origin": primary["origin"] if primary else (0, 0, 0),
+                "t": primary["t"] if primary else None,
+                "rotation": primary["rotation"] if primary else (0, 0, 0),
+                "layer_id": primary["layer_id"] if primary else 0,
+                "hidden": primary["hidden"] if primary else False,
+                "world_bounds": world_bounds,
+                "instance_count": len(inst_list),
+            })
+
+        layer_infos = []
+        for lid in sorted(layers):
+            attrs = layers[lid]["attributes"]
+            layer_infos.append({
+                "layer_id": lid,
+                "name": attrs.get("_name", ""),
+                "color": attrs.get("_color"),
+                "hidden": attrs.get("_hidden") == "1",
+            })
+
+        return {
+            "has_scene_graph": has_graph,
+            "models": model_infos,
+            "layers": layer_infos,
+        }
+
+    def world_voxels(self) -> Dict[Tuple[int, int, int], int]:
+        """Compose all visible model instances into a single world-space voxel dictionary."""
+        instances, _, has_graph = self._collect_placed_instances()
+        if not has_graph:
+            return dict(self.models[0].voxels)
+
+        world: Dict[Tuple[int, int, int], int] = {}
+        for inst in instances:
+            if inst["hidden"]:
+                continue
+            model = self.models[inst["model_index"]]
+            if not model.voxels:
+                continue
+            size = model.file_size()
+            cx, cy, cz = size[0] // 2, size[1] // 2, size[2] // 2
+            mat = inst["mat"]
+            t = inst["t"]
+            for (x, y, z), color in model.voxels.items():
+                rx, ry, rz = _apply_matrix(mat, (x - cx, y - cy, z - cz))
+                world[(rx + t[0], ry + t[1], rz + t[2])] = color
+        return world
+
+
+def _parse_vox_chunks(data: bytes) -> Tuple[int, List[Tuple[bytes, bytes, bytes]]]:
+    """Parse header and top-level MAIN child chunks from raw .vox bytes."""
+    if data[:4] != b"VOX ":
+        raise ValueError("Invalid .vox file format")
+    version = struct.unpack_from("<I", data, 4)[0]
+    if data[8:12] != b"MAIN":
+        raise ValueError("Expected MAIN chunk")
+    main_content = struct.unpack_from("<I", data, 12)[0]
+
+    chunks = []
+    pos = 20 + main_content
+    while pos + 12 <= len(data):
+        chunk_id = data[pos:pos + 4]
+        n_content, n_children = struct.unpack_from("<II", data, pos + 4)
+        end = pos + 12 + n_content + n_children
+        if end > len(data):
+            raise ValueError(f"Chunk {chunk_id!r} at byte {pos} runs past the end of the file")
+        chunks.append((chunk_id, data[pos + 12:pos + 12 + n_content], data[pos:end]))
+        pos = end
+    return version, chunks
+
+
+def read_vox_scene(filepath: Path) -> VoxScene:
+    """Read a .vox file into a VoxScene containing all models and preserved chunks."""
+    data = Path(filepath).read_bytes()
+    version, chunks = _parse_vox_chunks(data)
+
+    models: List[VoxelModel] = []
+    palette = None
+    spare_rgba = bytes(4)
+    layout: list = []
+    i = 0
+    while i < len(chunks):
+        chunk_id, content, raw = chunks[i]
+        if chunk_id == b"SIZE":
+            if i + 1 >= len(chunks) or chunks[i + 1][0] != b"XYZI":
+                raise ValueError("SIZE chunk is not followed by XYZI")
+            size_x, size_y, size_z = struct.unpack_from("<III", content)
+            model = VoxelModel(min(size_x, GRID), min(size_y, GRID), min(size_z, GRID))
+            xyzi = chunks[i + 1][1]
+            num_voxels = struct.unpack_from("<I", xyzi)[0]
+            for j in range(num_voxels):
+                x, y, z, color_index = xyzi[4 + 4 * j:8 + 4 * j]
+                if color_index:
+                    model.voxels[(x, y, z)] = color_index
+            model.loaded_size = (model.size_x, model.size_y, model.size_z)
+            model.loaded_count = len(model.voxels)
+            if not models:
+                layout.append("MODELS")
+            models.append(model)
+            i += 2
+            continue
+        if chunk_id == b"PACK":
+            layout.append("PACK")
+        elif chunk_id == b"RGBA":
+            entries = [tuple(content[4 * k:4 * k + 4]) for k in range(256)]
+            palette = [(0, 0, 0, 0)] + entries[:255]
+            spare_rgba = content[1020:1024]
+            layout.append("RGBA")
+        else:
+            layout.append(raw)
+        i += 1
+
+    if not models:
+        raise ValueError("No model (SIZE and XYZI chunks) in file")
+    scene = VoxScene(
+        models=models,
+        palette=palette,
+        spare_rgba=spare_rgba,
+        version=version,
+        layout=layout,
+    )
+    return scene
+
+
+def read_vox_file(filepath: Path, model_index: int = 0) -> VoxelModel:
+    """Read a .vox file and return the requested VoxelModel attached to its VoxScene."""
+    scene = read_vox_scene(filepath)
+    model = scene.get_model(model_index)
+    model._scene = scene
+    model.layout = scene.layout
+    return model
+
+
+def _keep_scene_placement_scene(scene: VoxScene) -> Tuple[list, Optional[str]]:
+    """Adjust nTRN transforms for every model whose size or origin shift changed."""
+    deltas: Dict[int, Tuple[int, int, int]] = {}
+    for idx, model in enumerate(scene.models):
+        if model.loaded_size is None:
+            continue
+        size = model.file_size()
+        delta = tuple(size[k] // 2 - model.loaded_size[k] // 2 - model.shift[k] for k in range(3))
+        if delta != (0, 0, 0):
+            deltas[idx] = delta
+
+    if not deltas:
+        return scene.layout, None
+
+    try:
+        shape_delta: Dict[int, Tuple[int, int, int]] = {}
+        animated_models: List[int] = []
+        for item in scene.layout:
+            if isinstance(item, bytes) and item[:4] == b"nSHP":
+                shp = _parse_shp(item)
+                model_ids = [mid for mid, _ in shp["models"]]
+                for mid in model_ids:
+                    if mid in deltas:
+                        if len(model_ids) > 1:
+                            animated_models.append(mid)
+                        else:
+                            shape_delta[shp["node_id"]] = deltas[mid]
+        if animated_models:
+            if 0 in animated_models:
+                return scene.layout, (
+                    "The first model is one frame of an animation; its size changed, "
+                    "so this frame may appear shifted against the others in MagicaVoxel"
+                )
+            return scene.layout, (
+                f"Model {animated_models[0]} is one frame of an animation; its size changed, "
+                "so this frame may appear shifted against the others in MagicaVoxel"
+            )
+        if not shape_delta:
+            return scene.layout, None
+
+        layout = []
+        for item in scene.layout:
+            if isinstance(item, bytes) and item[:4] == b"nTRN":
+                trn = _parse_trn(item)
+                if trn["child_id"] in shape_delta:
+                    delta = shape_delta[trn["child_id"]]
+                    for frame in trn["frames"]:
+                        offset = _rotate(int(frame.get("_r", "4")), delta)
+                        t = [int(c) for c in frame.get("_t", "0 0 0").split()]
+                        frame["_t"] = " ".join(str(t[i] + offset[i]) for i in range(3))
+                    item = _pack_trn(trn)
+            layout.append(item)
+        return layout, None
+    except (struct.error, ValueError):
+        return scene.layout, (
+            "Couldn't read the file's scene graph to keep the model in place; "
+            "it may appear shifted in MagicaVoxel"
+        )
 
 
 def _keep_scene_placement(model: VoxelModel, size: Tuple[int, int, int]) -> Tuple[list, Optional[str]]:
-    """Adjust nTRN transforms for model 0 when its size or origin shift changes."""
+    """Adjust nTRN transforms for a standalone VoxelModel when its size or origin shift changes."""
     if model.loaded_size is None:
         return model.layout, None
     delta = tuple(size[i] // 2 - model.loaded_size[i] // 2 - model.shift[i] for i in range(3))
@@ -951,17 +2063,11 @@ def _keep_scene_placement(model: VoxelModel, size: Tuple[int, int, int]) -> Tupl
         shapes, animated = set(), False
         for item in model.layout:
             if isinstance(item, bytes) and item[:4] == b"nSHP":
-                node_id = struct.unpack_from("<i", item, 12)[0]
-                _, pos = _read_dict(item, 16)
-                count = struct.unpack_from("<i", item, pos)[0]
-                pos += 4
-                model_ids = []
-                for _ in range(count):
-                    model_ids.append(struct.unpack_from("<i", item, pos)[0])
-                    _, pos = _read_dict(item, pos + 4)
+                shp = _parse_shp(item)
+                model_ids = [mid for mid, _ in shp["models"]]
                 if 0 in model_ids:
-                    shapes.add(node_id)
-                    animated |= count > 1
+                    shapes.add(shp["node_id"])
+                    animated |= len(model_ids) > 1
         if animated:
             return model.layout, (
                 "The first model is one frame of an animation; its size changed, "
@@ -973,26 +2079,13 @@ def _keep_scene_placement(model: VoxelModel, size: Tuple[int, int, int]) -> Tupl
         layout = []
         for item in model.layout:
             if isinstance(item, bytes) and item[:4] == b"nTRN":
-                n_content = struct.unpack_from("<I", item, 4)[0]
-                node_id = struct.unpack_from("<i", item, 12)[0]
-                attributes, pos = _read_dict(item, 16)
-                child, reserved, layer, num_frames = struct.unpack_from("<iiii", item, pos)
-                if child in shapes:
-                    pos += 16
-                    frames = []
-                    for _ in range(num_frames):
-                        frame, pos = _read_dict(item, pos)
+                trn = _parse_trn(item)
+                if trn["child_id"] in shapes:
+                    for frame in trn["frames"]:
                         offset = _rotate(int(frame.get("_r", "4")), delta)
                         t = [int(c) for c in frame.get("_t", "0 0 0").split()]
                         frame["_t"] = " ".join(str(t[i] + offset[i]) for i in range(3))
-                        frames.append(frame)
-                    content = (
-                        struct.pack("<i", node_id)
-                        + _pack_dict(attributes)
-                        + struct.pack("<iiii", child, reserved, layer, num_frames)
-                        + b"".join(_pack_dict(frame) for frame in frames)
-                    )
-                    item = _chunk(b"nTRN", content, item[12 + n_content:])
+                    item = _pack_trn(trn)
             layout.append(item)
         return layout, None
     except (struct.error, ValueError):
@@ -1002,15 +2095,124 @@ def _keep_scene_placement(model: VoxelModel, size: Tuple[int, int, int]) -> Tupl
         )
 
 
-def render_model_to_image(model: VoxelModel, angle: str, output_path: Path) -> bool:
-    """Render a depth-shaded orthographic PNG view of a Z-up VoxelModel."""
-    if not PIL_AVAILABLE:
+def _validate_model_for_write(model: VoxelModel) -> None:
+    """Validate voxel coordinates, colour indices, and palette length before writing."""
+    for (x, y, z), color_index in model.voxels.items():
+        if not (0 <= x < GRID and 0 <= y < GRID and 0 <= z < GRID):
+            raise ValueError(f"Voxel ({x}, {y}, {z}) is outside the 0-255 grid")
+        if not 1 <= color_index <= 255:
+            raise ValueError(f"Voxel ({x}, {y}, {z}) has color index {color_index}, outside 1-255")
+    if len(model.palette) != 256:
+        raise ValueError(f"Palette has {len(model.palette)} entries, expected 256")
+
+
+def _encode_model_chunks(model: VoxelModel, size: Tuple[int, int, int]) -> bytes:
+    """Serialize one VoxelModel into SIZE + XYZI chunks."""
+    return (
+        _chunk(b"SIZE", struct.pack("<III", *size))
+        + _chunk(
+            b"XYZI",
+            struct.pack("<I", len(model.voxels))
+            + b"".join(struct.pack("<4B", x, y, z, c) for (x, y, z), c in model.voxels.items()),
+        )
+    )
+
+
+def _atomic_write_bytes(filepath: Path, data: bytes) -> None:
+    """Write raw bytes to filepath atomically via a temporary file in the same directory."""
+    filepath = Path(filepath)
+    fd, tmp_path = tempfile.mkstemp(dir=filepath.parent, prefix=f".{filepath.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, filepath)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def write_vox_scene(filepath: Path, scene: VoxScene) -> Optional[str]:
+    """Validate and atomically write a VoxScene to disk, returning any scene placement note."""
+    scene._sync_models()
+    if len(scene.palette) != 256:
+        raise ValueError(f"Palette has {len(scene.palette)} entries, expected 256")
+    for model in scene.models:
+        _validate_model_for_write(model)
+
+    layout, note = _keep_scene_placement_scene(scene)
+    models_bytes = b"".join(_encode_model_chunks(m, m.file_size()) for m in scene.models)
+    rgba_chunk = _chunk(
+        b"RGBA",
+        b"".join(struct.pack("<4B", *scene.palette[i]) for i in range(1, 256)) + scene.spare_rgba,
+    )
+    pack_chunk = _chunk(b"PACK", struct.pack("<I", len(scene.models)))
+
+    children = []
+    for item in layout:
+        if item in ("MODELS", "MODEL"):
+            children.append(models_bytes)
+        elif item == "PACK":
+            children.append(pack_chunk)
+        elif item == "RGBA":
+            children.append(rgba_chunk)
+        else:
+            children.append(item)
+    if "RGBA" not in layout:
+        children.append(rgba_chunk)
+
+    data = b"VOX " + struct.pack("<I", scene.version) + _chunk(b"MAIN", b"", b"".join(children))
+    _atomic_write_bytes(filepath, data)
+    return note
+
+
+def write_vox_file(filepath: Path, model: VoxelModel) -> Optional[str]:
+    """Validate and atomically write a VoxelModel (or its parent VoxScene) to disk."""
+    scene = getattr(model, "_scene", None)
+    if scene is not None:
+        scene.palette = model.palette
+        return write_vox_scene(filepath, scene)
+
+    _validate_model_for_write(model)
+    size = model.file_size()
+    layout, note = _keep_scene_placement(model, size)
+    model_chunks = _encode_model_chunks(model, size)
+    rgba_chunk = _chunk(
+        b"RGBA",
+        b"".join(struct.pack("<4B", *model.palette[i]) for i in range(1, 256)) + model.spare_rgba,
+    )
+
+    children = []
+    for item in layout:
+        if item == "MODEL":
+            children.append(model_chunks)
+        elif item == "RGBA":
+            children.append(rgba_chunk)
+        else:
+            children.append(item)
+    if "RGBA" not in layout:
+        children.append(rgba_chunk)
+    data = b"VOX " + struct.pack("<I", model.version) + _chunk(b"MAIN", b"", b"".join(children))
+    _atomic_write_bytes(filepath, data)
+    return note
+
+
+def _render_voxels_to_image(
+    voxels: Dict[Tuple[int, int, int], int],
+    palette: List[Tuple[int, int, int, int]],
+    angle: str,
+    output_path: Path,
+) -> bool:
+    """Render a depth-shaded orthographic PNG view from an arbitrary voxel dictionary."""
+    if not PIL_AVAILABLE or not voxels:
         return False
 
-    if not model.voxels:
-        return False
-
-    (x0, y0, z0), (x1, y1, z1) = model.get_extent()
+    xs = [x for x, _, _ in voxels]
+    ys = [y for _, y, _ in voxels]
+    zs = [z for _, _, z in voxels]
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    z0, z1 = min(zs), max(zs)
 
     views = {
         "front": (x1 - x0 + 1, z1 - z0 + 1, lambda x, y, z: (x - x0, z1 - z, y)),
@@ -1023,25 +2225,29 @@ def render_model_to_image(model: VoxelModel, angle: str, output_path: Path) -> b
     if angle not in views:
         return False
     width, height, project = views[angle]
+    max_dim = 2048
+    stride = max(1, math.ceil(max(width, height) / max_dim))
+    img_w = max(1, math.ceil(width / stride))
+    img_h = max(1, math.ceil(height / stride))
 
-    nearest = {}
-    for (x, y, z), color_index in model.voxels.items():
+    nearest: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    for (x, y, z), color_index in voxels.items():
         column, row, depth = project(x, y, z)
-        key = (column, row)
+        key = (column // stride, row // stride)
         if key not in nearest or depth < nearest[key][0]:
             nearest[key] = (depth, color_index)
 
     depths = [d for d, _ in nearest.values()]
     near, span = min(depths), (max(depths) - min(depths)) or 1
 
-    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    img = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
     pixels = img.load()
     for (column, row), (depth, color_index) in nearest.items():
-        r, g, b, a = model.palette[color_index]
+        r, g, b, a = palette[color_index]
         light = 1 - 0.55 * (depth - near) / span
         pixels[column, row] = (int(r * light), int(g * light), int(b * light), a)
-    scale = max(1, 256 // max(width, height))
-    img = img.resize((width * scale, height * scale), Image.NEAREST)
+    scale = max(1, 256 // max(img_w, img_h))
+    img = img.resize((img_w * scale, img_h * scale), Image.NEAREST)
 
     try:
         img.save(output_path, "PNG")
@@ -1050,14 +2256,37 @@ def render_model_to_image(model: VoxelModel, angle: str, output_path: Path) -> b
         return False
 
 
+def render_model_to_image(model: VoxelModel, angle: str, output_path: Path) -> bool:
+    """Render a depth-shaded orthographic PNG view of a single Z-up VoxelModel."""
+    return _render_voxels_to_image(model.voxels, model.palette, angle, output_path)
+
+
 def render_model_all_angles(model: VoxelModel, base_output_path: Path) -> Dict[str, Path]:
-    """Render orthographic PNG views from all six sides and return saved file paths."""
+    """Render orthographic PNG views of a single model from all six sides."""
     angles = ["front", "back", "left", "right", "top", "bottom"]
     results = {}
 
     for angle in angles:
         output_path = base_output_path.parent / f"{base_output_path.stem}_{angle}.png"
         if render_model_to_image(model, angle, output_path):
+            results[angle] = output_path
+
+    return results
+
+
+def render_scene_to_image(scene: VoxScene, angle: str, output_path: Path) -> bool:
+    """Render a depth-shaded orthographic PNG view of the composed VoxScene."""
+    return _render_voxels_to_image(scene.world_voxels(), scene.palette, angle, output_path)
+
+
+def render_scene_all_angles(scene: VoxScene, base_output_path: Path) -> Dict[str, Path]:
+    """Render orthographic PNG views of the composed VoxScene from all six sides."""
+    angles = ["front", "back", "left", "right", "top", "bottom"]
+    results = {}
+
+    for angle in angles:
+        output_path = base_output_path.parent / f"{base_output_path.stem}_{angle}.png"
+        if render_scene_to_image(scene, angle, output_path):
             results[angle] = output_path
 
     return results
